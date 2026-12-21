@@ -2767,7 +2767,9 @@ async def trade_execute(req: TradeExecuteRequest):
 class TestPlaceRequest(BaseModel):
     session_id: str
     instrument: str = "NIFTY"
-    price: float = 0.05
+    # 0 means "calculate automatically". The previous 0.05 default
+    # unintentionally capped every test order at five paise.
+    price: float = 0.0
     qty_lots: int = 1
     side: str = "AUTO"
     max_deploy_pct: float = 95.0
@@ -2790,18 +2792,52 @@ async def test_place(req: TestPlaceRequest):
         return {"success": False, "stage": "affordable_chain", "error": chain.get("error"), "chain": chain}
     sess = get_session(req.session_id)
     sel = chain["selected"]
-    # Test order limit deliberately below LTP to reduce fill probability, then cancel.
-    safe_limit = max(0.05, round(float(sel["ltp"]) * 0.80, 2))
-    if req.price and req.price > 0:
-        safe_limit = min(safe_limit, float(req.price))
-    qty = max(1, int(req.qty_lots)) * int(sel["lot_size"])
+    # This is a REAL broker order, not a simulation. Keep the limit one
+    # exchange tick below LTP to reduce (but never eliminate) fill risk.
+    # NSE option premium tick is commonly ₹0.05; confirm the current contract
+    # tick size from the broker/scrip master before live deployment.
+    try:
+        ltp = float(sel["ltp"])
+        lot_size = int(sel["lot_size"])
+        lots = int(req.qty_lots)
+    except (TypeError, ValueError, KeyError) as exc:
+        return {"success": False, "stage": "order_validation",
+                "error": f"Invalid selected contract data: {exc}", "selected": sel}
+
+    if not math.isfinite(ltp) or ltp <= 0:
+        return {"success": False, "stage": "order_validation",
+                "error": f"Invalid option LTP: {ltp}", "selected": sel}
+    if lot_size <= 0 or lots <= 0:
+        return {"success": False, "stage": "order_validation",
+                "error": "Lot size and qty_lots must both be positive", "selected": sel}
+    if lots > 1:
+        logger.warning("Test order requested for %s lots; test with one lot first", lots)
+
+    tick_size = 0.05
+    safe_limit = max(tick_size, math.floor((ltp - tick_size) / tick_size + 1e-9) * tick_size)
+    # A user-supplied price is an optional upper cap. Ignore 0/0.05 because
+    # older frontends may still send the old default value of ₹0.05.
+    if req.price is not None and float(req.price) > tick_size:
+        requested_cap = math.floor(float(req.price) / tick_size + 1e-9) * tick_size
+        safe_limit = min(safe_limit, requested_cap)
+    safe_limit = round(safe_limit, 2)
+    qty = lots * lot_size
     place_url = f"{sess['base_url']}/quick/order/rule/ms/place"
     jData = {
         "am": "NO", "dq": "0", "es": chain["fo_segment"], "mp": "0",
         "pc": "NRML", "pf": "N", "pr": f"{safe_limit:.2f}", "pt": "L",
         "qt": str(qty), "rt": "DAY", "tp": "0", "ts": sel["p_trd_symbol"], "tt": "B",
     }
-    place_diag = {"url": place_url, "jData": jData, "selected": sel, "chain_summary": {k: chain.get(k) for k in ("wallet", "budget", "spot", "atm", "expiry")}}
+    place_diag = {"url": place_url, "jData": jData, "selected": sel,
+                  "limit_price_reason": "one tick below selected option LTP; optional user cap applied",
+                  "tick_size_assumption": tick_size,
+                  "chain_summary": {k: chain.get(k) for k in ("wallet", "budget", "spot", "atm", "expiry")}}
+    if not rl.check_order():
+        return {"success": False, "stage": "rate_limit",
+                "error": f"Order rate limit exceeded: {rl.status()['order_api']}",
+                "place": place_diag}
+    logger.info("TEST order attempt: symbol=%s qty=%s limit=%s ltp=%s",
+                sel.get("p_trd_symbol"), qty, safe_limit, ltp)
     async with httpx.AsyncClient(timeout=20) as c:
         try:
             r = await c.post(place_url, headers={"accept": "application/json", "Auth": sess["session_token"], "Sid": sess["session_sid"], "neo-fin-key": NEO_FIN_KEY, "Content-Type": "application/x-www-form-urlencoded"}, data={"jData": json.dumps(jData)})
@@ -2820,13 +2856,22 @@ async def test_place(req: TestPlaceRequest):
             except httpx.HTTPError as e:
                 cancel_diag = {"transport_error": f"{type(e).__name__}: {e}"}
     rejected_reason = body.get("emsg") or body.get("message") if isinstance(body, dict) else None
+    cancel_body = cancel_diag.get("body") if isinstance(cancel_diag, dict) else None
+    cancel_confirmed = isinstance(cancel_body, dict) and cancel_body.get("stat") == "Ok"
+    if order_no and cancel_confirmed:
+        verdict = "accepted_and_cancel_confirmed"
+    elif order_no:
+        verdict = "accepted_but_cancel_not_confirmed_check_orders"
+    else:
+        verdict = "rejected"
     return {
         "success": bool(order_no),
-        "verdict": "accepted (and cancelled)" if order_no else "rejected",
+        "verdict": verdict,
         "rejected_reason": rejected_reason,
         "place": place_diag,
         "cancel": cancel_diag,
-        "note": "Test order uses affordable strike selection, not fixed ATM CE.",
+        "warning": "A test order is a real order and may execute before cancellation. Verify the Kotak order book immediately.",
+        "note": "Test order uses affordable strike selection, not fixed ATM CE. Inspect place.body/emsg and place.body_snippet for broker rejection details.",
     }
 
 class ResolveStrikeRequest(BaseModel):
