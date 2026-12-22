@@ -2456,8 +2456,8 @@ class LossLimitRequest(BaseModel):
 async def risk_loss_limit(req: LossLimitRequest):
     get_session(req.session_id)
     risk_engine.set_loss_limit(req.enabled)
-    if not req.enabled:
-        asyncio.create_task(_notify_trade("Daily loss limit switched OFF. Each trade's own stop loss stays on."))
+    asyncio.create_task(_notify_trade(
+        f"Daily loss limit switched {'ON' if req.enabled else 'OFF'}. Each trade's own stop loss stays on."))
     return {"success": True, "state": risk_engine.state()}
 
 @app.post("/risk/reset_day")
