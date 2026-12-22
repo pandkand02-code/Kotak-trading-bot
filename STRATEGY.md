@@ -83,6 +83,18 @@ Buying what Rs 3,612 can afford:
 
 The one hopeful number is the first rule on SENSEX. It had a 12% chance of being luck on its own; with four rules judged there, the chance that at least one looks that good by luck is about 40%. The same rule made NIFTY worse. Rules dropped earlier: bouncing off zones on non-trending days, breakouts on any day, break and retest, and needing a zone behind the entry.
 
+### Buying at once in a trend
+
+Buying as soon as a trend is recognised, instead of waiting for a dip, bounce or break. One lot after costs; 2017 to 2021 uses estimated option prices.
+
+| Entry | 2017 to 2021 | 2022 to 2023 | 2024 to July 2026 |
+|---|---|---|---|
+| Wait for the setup (used) | +2.98%, +Rs 105,292 | +1.88%, +Rs 43,410 | -0.56%, -Rs 21,334 |
+| Buy at once | +1.39%, +Rs 137,931 | +0.53%, +Rs 32,370 | -0.61%, -Rs 51,300 |
+| Buy at once, only when ADX is 25 or more and the move is straight (0.6) | +1.79%, +Rs 62,094 | -0.86%, -Rs 3,983 | +0.78%, +Rs 28,659 |
+
+Neither beat waiting in both periods used for choosing, so neither is used.
+
 ### Range, choppy, quiet and volatile days
 
 Five approaches were tried: Bollinger band with RSI, fading the day's edges back to its average, rejection at pivots, breakout from a tight range, and an EMA cross with MACD and RSI. On range days all five lost or broke even in both 2017 to 2021 and 2022 to 2023. On the other days none was convincingly positive in both; the closest, the EMA cross on choppy days, had 24 trades in 2022 to 2023 and lost Rs 939. So the bot waits.
@@ -105,3 +117,12 @@ python3 -m unittest discover -s tests
 ```
 
 `strategy_backtest.py` explains where the option files come from.
+
+## Overnight practice record
+
+Of 28 further strategies tested in December 2026, none passed the mark set beforehand. The nearest is being practised without orders:
+
+- At 15:20, a price in the top fifth of the day's range notes a CE purchase, the bottom fifth a PE purchase. At the money, nearest expiry after today, one lot.
+- At 09:20 the next trading day it notes the sale.
+
+`overnight.py` does this on the server for NIFTY and SENSEX and saves to `overnight_practice.json`. It has no access to the order functions. The PRACTICE tab shows every day, including those with no trade and those missed because a price could not be read. Compare "at real buy/sell prices" with "as tested": if the real figure is clearly worse, the test was too kind. A few months of results cannot prove the idea works, only that it was priced fairly.

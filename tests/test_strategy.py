@@ -96,6 +96,17 @@ class Strategy(unittest.TestCase):
             self.assertEqual({c["view"] for c in s["checks"]} - {"up", "down", "flat"}, set())
             self.assertIn("RSI (14)", [c["name"] for c in s["checks"] if not c["used"]])
 
+    def test_waiting_reason_names_only_levels_still_ahead(self):
+        f = {"price": 25291, "ema9": 25330, "ema20": 25367, "ema50": 25440, "or_high": 25609, "or_low": 25449,
+             "minute": 755}
+        ctx = strategy.Context(25760, 25533, 25562, 250)
+        text = strategy._waiting_for("TREND_DOWN", "", f, ctx)
+        self.assertIn("Buys PE on a bounce to about 25367", text)
+        self.assertNotIn("yesterday", text)
+        self.assertNotIn("opening range", text)
+        self.assertIn("yesterday's low (25200)",
+                      strategy._waiting_for("TREND_DOWN", "", f, strategy.Context(25760, 25200, 25562, 250)))
+
     def test_premium_exits_follow_the_index(self):
         near = strategy.premium_exits(24000, 24000, 110, "CE", 3 * 1440, 40, 120)
         wide = strategy.premium_exits(24000, 24000, 110, "CE", 3 * 1440, 80, 240)

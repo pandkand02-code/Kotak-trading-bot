@@ -11,3 +11,6 @@ sessions.json
 # Open live trades and their stops. Losing this drops their protection.
 trades_state.json*
 risk_settings.json*
+
+# Practice record of the overnight idea.
+overnight_practice.json*
