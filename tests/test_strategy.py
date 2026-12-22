@@ -62,6 +62,21 @@ class Strategy(unittest.TestCase):
             if s["action"] != "WAIT":
                 self.assertTrue(p.first_entry_min <= s["features"]["minute"] <= p.last_entry_min)
 
+    def test_emas_must_agree(self):
+        loose = [s["action"] for s in self.signals(trending(), ema_stack=False)]
+        for s, before in zip(self.signals(trending()), loose):
+            order = strategy.ema_order(s["features"])
+            if s["action"] != "WAIT":
+                self.assertEqual(order, 1)
+            elif before != "WAIT":
+                self.assertNotEqual(order, 1)
+
+    def test_every_decision_explains_itself(self):
+        for s in self.signals(trending())[30:]:
+            self.assertTrue(s["reason"])
+            self.assertEqual({c["view"] for c in s["checks"]} - {"up", "down", "flat"}, set())
+            self.assertIn("RSI (14)", [c["name"] for c in s["checks"] if not c["used"]])
+
     def test_premium_exits_follow_the_index(self):
         near = strategy.premium_exits(24000, 24000, 110, "CE", 3 * 1440, 40, 120)
         wide = strategy.premium_exits(24000, 24000, 110, "CE", 3 * 1440, 80, 240)
@@ -144,6 +159,18 @@ class Live(unittest.TestCase):
         self.assertEqual(sent["qty"], 65)
         self.assertGreater(sent["sl_pct"], 10)
         self.assertGreater(sent["tp_pct"], sent["sl_pct"])
+
+    def test_no_automatic_trade_without_a_chart_signal(self):
+        enter = mock.AsyncMock()
+        for action in ("WAIT", "BLOCKED_BY_RISK"):
+            signal = {"success": True, "action": action, "option_side": None, "chart": {"reason": "range"}}
+            with mock.patch.object(main, "advanced_signal", mock.AsyncMock(return_value=signal)), \
+                    mock.patch.object(main.trade_manager, "active", lambda *a: []), \
+                    mock.patch.object(main.trade_manager, "enter", enter):
+                r = asyncio.run(main._execute_trade_plan(main.TradeExecuteRequest(
+                    session_id="s", bypass_time_check=True)))
+            self.assertFalse(r["success"])
+        enter.assert_not_awaited()
 
 
 if __name__ == "__main__":
