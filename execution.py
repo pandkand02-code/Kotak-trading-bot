@@ -23,6 +23,7 @@ This module knows nothing about HTTP. main.py supplies a broker object with:
 
 from __future__ import annotations
 import asyncio
+import glob
 import json
 import logging
 import math
@@ -31,6 +32,8 @@ import time
 import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+from statefile import write_json
 
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
@@ -47,6 +50,7 @@ POSITION_LAG_S = 10.0      # the position book can trail the order book after a 
 POSITION_CHECK_S = 5.0
 POSITION_BLIND_S = 5.0     # how long an exit waits for an unreadable position book
 STALE_QUOTE_S = 10.0
+PROBLEM_SHOWN_S = 24 * 3600
 RISK_SYNC_S = 10.0
 BOOKS_DOWN_S = 15.0
 AUTO_EXIT_MIN = 15 * 60 + 20
@@ -227,39 +231,53 @@ class TradeManager:
         self._risk_synced: dict[str, float] = {}
         self._read_error = ""      # what Kotak last said when a book couldn't be read
         self._books_down: dict[str, float] = {}   # sid -> since when, negative once alerted
+        self.problem = ""          # shown on the page until it is old
+        self._save_failed = False
         self._load()
 
     # ── persistence ──────────────────────────────────────────────────────
     def _load(self) -> None:
-        if not os.path.exists(self.path):
-            return
-        try:
-            with open(self.path) as f:
-                self.trades = {t["id"]: t for t in json.load(f)}
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            # Keep the unreadable file: it may be the only record of an open trade.
-            backup = f"{self.path}.unreadable-{int(self.clock())}"
+        if os.path.exists(self.path):
             try:
-                os.replace(self.path, backup)
-            except OSError:
-                pass
-            self.alert(f"Saved trades could not be read ({e}). Check Kotak for open "
-                       f"positions; the old file is kept as {backup}.")
+                with open(self.path) as f:
+                    self.trades = {t["id"]: t for t in json.load(f)
+                                   if (t["state"], t["symbol"], t["sid"])}
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                # Keep the unreadable file: it may be the only record of an open trade.
+                logger.error(f"[exec] saved trades unreadable: {e}")
+                try:
+                    os.replace(self.path, f"{self.path}.unreadable-{int(self.clock())}")
+                except OSError:
+                    pass
+        # Look for set-aside files rather than remembering this failure, so the
+        # warning isn't lost if the server restarts again before anyone sees it.
+        for old in glob.glob(glob.escape(self.path) + ".unreadable-*"):
+            try:
+                age = self.clock() - int(old.rsplit("-", 1)[1])
+            except ValueError:
+                continue
+            if age < PROBLEM_SHOWN_S:
+                self.problem = ("The bot's saved trades were damaged, so any trade it had open has NO STOP LOSS. "
+                                "Check the Kotak app now and close or protect open positions yourself.")
+
+    def announce_problem(self) -> None:
+        """Once the server is up, so that the Telegram message can be sent."""
+        if self.problem:
+            self.alert(self.problem)
 
     def _save(self) -> None:
         today = ist_date(self.clock())
         keep = [t for t in self.trades.values()
                 if t["state"] in ACTIVE or ist_date(t["closed_at"]) == today]
         self.trades = {t["id"]: t for t in keep}
-        tmp = self.path + ".tmp"
         try:
-            with open(tmp, "w") as f:
-                json.dump(keep, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path)
+            write_json(self.path, keep)
+            self._save_failed = False
         except OSError as e:
-            logger.error(f"[exec] could not save trades: {e}")
+            if not self._save_failed:
+                self._save_failed = True
+                self.alert(f"Trades can't be saved to disk ({e}). Stops still run, but a restart "
+                           f"would drop them. Check the server's free disk space.")
 
     # ── messages ─────────────────────────────────────────────────────────
     def alert(self, text: str, level: str = "error", telegram: bool = True) -> None:
@@ -832,4 +850,5 @@ class TradeManager:
             "done": [self.view(t) for t in mine if t["state"] == CLOSED
                      and ist_date(t["closed_at"]) == today],
             "alerts": self.alerts[-20:],
+            "problem": self.problem,
         }

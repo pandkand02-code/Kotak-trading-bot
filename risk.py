@@ -20,6 +20,8 @@ import json, logging, math, os, time
 from dataclasses import dataclass, field
 from datetime import date
 
+from statefile import write_json
+
 logger = logging.getLogger(__name__)
 
 
@@ -85,10 +87,7 @@ class RiskEngine:
             self.s.halted, self.s.halted_reason, self.s.halted_by = False, "", ""
         self._evaluate_caps()
         if self._settings_path:
-            tmp = self._settings_path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump({"loss_limit_enabled": self.s.loss_limit_on}, f)
-            os.replace(tmp, self._settings_path)
+            write_json(self._settings_path, {"loss_limit_enabled": self.s.loss_limit_on})
 
     # ── lifecycle ────────────────────────────────────────────────────────
     def set_wallet(self, available_margin: float) -> None:

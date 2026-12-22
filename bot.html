@@ -228,6 +228,7 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
   </div>
 </div>
 
+<div id="problemBar" role="alert" style="display:none;background:#b00020;color:#fff;text-align:center;font-size:13px;font-weight:700;padding:10px"></div>
 <div id="lossOffBar" role="status" style="display:none;background:var(--red);color:#fff;text-align:center;font-size:12px;font-weight:700;padding:6px 10px"></div>
 
 <!-- STATS -->
@@ -1516,6 +1517,9 @@ function applyLive(r){
   if(accErr && accErr !== G._accErr) log(accErr,'error');
   G._accErr = accErr;
   if(r.account && r.account.ok){ G.account = r.account; G.accountAt = Date.now(); }
+  const prob = document.getElementById('problemBar');
+  prob.textContent = r.problem || '';
+  prob.style.display = r.problem ? 'block' : 'none';
   if(r.risk){ G.risk = r.risk; renderLossLimit(); }
   if(r.risk && r.risk.halted && G.botOn){
     log('🛑 RISK ENGINE HALTED: '+r.risk.halted_reason,'error');
