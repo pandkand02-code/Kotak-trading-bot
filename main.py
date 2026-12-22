@@ -1854,7 +1854,7 @@ _history_cache: dict[str, dict] = {}
 
 
 async def _yahoo_5m(instrument: str, days: int) -> list[dict]:
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with http_client(timeout=10) as c:
         bars, err = await _yahoo_intraday_bars(c, instrument, days, "5m")
     if err:
         logger.warning(f"5m candles for {instrument}: {err}")
