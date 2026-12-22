@@ -2,9 +2,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 import os
-import httpx, json, asyncio, time, re, sqlite3, hashlib, html, math
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+import httpx, json, asyncio, time, re, html, math
+from datetime import datetime
 from zoneinfo import ZoneInfo
 from collections import deque
 from pydantic import BaseModel
@@ -202,7 +201,6 @@ def _sessions_load() -> None:
 @app.on_event("startup")
 async def _on_startup():
     _sessions_load()
-    _news_db_init()
     trade_manager.ensure_running()   # resume stops for trades left open by a restart
 
 from streamer import KotakStreamer
@@ -1145,466 +1143,7 @@ async def get_market_data(req: QuoteRequest):
         "ws": ws_status,
     }
 
-_BULL_WORDS = {"surge", "rally", "gain", "gains", "upgrade", "beat", "beats", "record",
-               "high", "strong", "rises", "jumps", "jump", "soars", "soar", "outperform",
-               "buy", "positive", "bullish", "accelerate", "recover", "recovery"}
-_BEAR_WORDS = {"plunge", "fall", "falls", "drop", "drops", "downgrade", "miss", "misses",
-               "weak", "cuts", "tumbles", "tumble", "slumps", "slump", "loss", "losses",
-               "sell", "negative", "bearish", "decline", "sink", "sinks", "crash"}
-
-
-_news_cache: dict[str, tuple[float, dict]] = {}
-_tg_cache: dict[str, tuple[float, dict]] = {}  # legacy endpoint kept but not used by execution
-TG_TTL = 180
-NEWS_TTL = 60
-NEWS_MAX_AGE_SECONDS = int(os.environ.get("NEWS_MAX_AGE_SECONDS", "1800"))
-NEWS_DB_FILE = os.environ.get("NEWS_DB_FILE", "news_memory.db")
-
-# Free near-live sources. Reality check: free RSS may publish late; the bot rejects
-# old items instead of pretending they are live. News is confirmation, not a trade trigger.
-# Each source is fetched independently and a failure on one doesn't affect the others
-# (see _fetch_free_news's try/except per source) — safe to add more candidates even
-# if a couple turn out to be blocked/rate-limited from this server's IP.
-_FREE_NEWS_SOURCES = [
-    ("google_nifty", "https://news.google.com/rss/search?q=NIFTY%20OR%20SENSEX%20OR%20RBI%20OR%20FII%20OR%20DII%20when:15m&hl=en-IN&gl=IN&ceid=IN:en"),
-    ("google_market", "https://news.google.com/rss/search?q=Indian%20stock%20market%20NSE%20BSE%20when:15m&hl=en-IN&gl=IN&ceid=IN:en"),
-    ("et_markets", "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"),
-    ("business_standard", "https://www.business-standard.com/rss/markets-106.rss"),
-    # Added for broader coverage — check the LOG tab's news fetch errors after
-    # deploying to confirm which of these actually resolve from your server;
-    # some financial sites block generic/datacenter traffic inconsistently.
-    ("moneycontrol", "https://www.moneycontrol.com/rss/latestnews.xml"),
-    ("livemint_markets", "https://www.livemint.com/rss/markets"),
-    ("google_rbi", "https://news.google.com/rss/search?q=RBI%20monetary%20policy%20OR%20repo%20rate%20when:60m&hl=en-IN&gl=IN&ceid=IN:en"),
-    ("google_fii_dii", "https://news.google.com/rss/search?q=FII%20DII%20flows%20India%20markets%20when:30m&hl=en-IN&gl=IN&ceid=IN:en"),
-    ("google_global_cues", "https://news.google.com/rss/search?q=Dow%20Jones%20OR%20Nasdaq%20OR%20SGX%20Nifty%20Asian%20markets%20when:60m&hl=en-IN&gl=IN&ceid=IN:en"),
-    ("financial_express", "https://www.financialexpress.com/market/feed/"),
-]
-
-_RELEVANCE_TERMS = {
-    "nifty", "sensex", "nse", "bse", "banknifty", "market", "markets", "stock", "stocks",
-    "rbi", "sebi", "fed", "fii", "dii", "rupee", "dollar", "usd", "crude", "oil",
-    "inflation", "cpi", "rate", "repo", "yield", "budget", "election", "global",
-    "gift", "sgx", "dow", "nasdaq", "s&p", "earnings",
-}
-
-class NewsSentimentRequest(BaseModel):
-    instrument: str = "NIFTY"
-    max_age_seconds: int = NEWS_MAX_AGE_SECONDS
-    force_refresh: bool = False
-
-
-def _news_db_init() -> None:
-    try:
-        with sqlite3.connect(NEWS_DB_FILE) as con:
-            con.execute("""
-                CREATE TABLE IF NOT EXISTS news_items (
-                    id TEXT PRIMARY KEY,
-                    source TEXT NOT NULL,
-                    headline TEXT NOT NULL,
-                    link TEXT,
-                    published_ts INTEGER,
-                    fetched_ts INTEGER NOT NULL,
-                    instrument TEXT,
-                    sentiment_score REAL DEFAULT 0,
-                    impact_score INTEGER DEFAULT 0,
-                    freshness_score INTEGER DEFAULT 0,
-                    relevance_score INTEGER DEFAULT 0,
-                    confidence_score INTEGER DEFAULT 0,
-                    used_for_trade INTEGER DEFAULT 0,
-                    reasons TEXT
-                )
-            """)
-            con.execute("CREATE INDEX IF NOT EXISTS idx_news_pub ON news_items(published_ts)")
-            con.execute("CREATE INDEX IF NOT EXISTS idx_news_inst ON news_items(instrument)")
-            con.commit()
-    except Exception as e:
-        logger.warning(f"news db init failed: {e}")
-
-
-def _strip_xml_html(text: str) -> str:
-    text = html.unescape(text or "")
-    text = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", text, flags=re.S)
-    text = re.sub(r"<[^>]+>", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _parse_rss_datetime(raw: str) -> int | None:
-    raw = _strip_xml_html(raw)
-    if not raw:
-        return None
-    try:
-        dt = parsedate_to_datetime(raw)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp())
-    except Exception:
-        pass
-    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S"):
-        try:
-            dt = datetime.strptime(raw, fmt)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return int(dt.timestamp())
-        except Exception:
-            continue
-    return None
-
-
-def _extract_rss_items(xml: str, source: str) -> list[dict]:
-    items: list[dict] = []
-    blocks = re.findall(r"<item\b[^>]*>(.*?)</item>", xml, flags=re.I | re.S)
-    if not blocks:
-        blocks = re.findall(r"<entry\b[^>]*>(.*?)</entry>", xml, flags=re.I | re.S)
-    for b in blocks[:40]:
-        title_m = re.search(r"<title[^>]*>(.*?)</title>", b, flags=re.I | re.S)
-        if not title_m:
-            continue
-        headline = _strip_xml_html(title_m.group(1))
-        if len(headline) < 8:
-            continue
-        link_m = re.search(r"<link[^>]*>(.*?)</link>", b, flags=re.I | re.S)
-        link = _strip_xml_html(link_m.group(1)) if link_m else ""
-        pub = None
-        for tag in ("pubDate", "published", "updated", "dc:date"):
-            m = re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", b, flags=re.I | re.S)
-            if m:
-                pub = _parse_rss_datetime(m.group(1))
-                if pub:
-                    break
-        items.append({"source": source, "headline": headline, "link": link, "published_ts": pub})
-    return items
-
-
-def _headline_score(text: str) -> tuple[float, int, list[str]]:
-    t = (text or "").lower()
-    score = 0.0
-    reasons: list[str] = []
-    # phrase dictionaries are defined below; tolerate startup order during import
-    for phrase, val in globals().get("_BULL_PHRASES", {}).items():
-        if phrase in t:
-            score += val
-            reasons.append(f"bull_phrase:{phrase}")
-    for phrase, val in globals().get("_BEAR_PHRASES", {}).items():
-        if phrase in t:
-            score += val
-            reasons.append(f"bear_phrase:{phrase}")
-    words = set(re.findall(r"[a-z]+", t))
-    bull_hits = words & _BULL_WORDS
-    bear_hits = words & _BEAR_WORDS
-    if bull_hits:
-        score += min(0.30, 0.08 * len(bull_hits))
-        reasons.append("bull_words:" + ",".join(sorted(bull_hits)[:4]))
-    if bear_hits:
-        score -= min(0.30, 0.08 * len(bear_hits))
-        reasons.append("bear_words:" + ",".join(sorted(bear_hits)[:4]))
-    impact_terms = words & globals().get("_HIGH_IMPACT_TERMS", set())
-    impact = 10 + min(90, len(impact_terms) * 18 + (20 if abs(score) >= 0.25 else 0))
-    return _clamp(score, -1.0, 1.0) if "_clamp" in globals() else max(-1, min(1, score)), impact, reasons
-
-
-def _news_relevance(headline: str, instrument: str) -> int:
-    t = (headline or "").lower()
-    words = set(re.findall(r"[a-z]+", t))
-    base = len(words & _RELEVANCE_TERMS) * 12
-    inst = instrument.lower()
-    if inst in t:
-        base += 25
-    if instrument.upper() == "NIFTY" and ("nifty" in t or "nse" in t or "indian stock" in t):
-        base += 20
-    if instrument.upper() == "SENSEX" and ("sensex" in t or "bse" in t or "indian stock" in t):
-        base += 20
-    return int(max(0, min(100, base)))
-
-
-def _freshness_score(published_ts: int | None, now_ts: int, max_age: int) -> tuple[int, int | None, bool]:
-    """
-    News freshness policy for intraday trading confirmation.
-
-    Fixes handled here:
-    - RSS feeds sometimes omit pubDate; treat those rows as fetched-now but medium confidence.
-    - RSS feeds can produce small future timestamps because of timezone/provider skew.
-    - Cached/ancient feed items must be stored only as memory, not used for trading.
-
-    Freshness bands:
-    - 0 to 5 minutes: full freshness.
-    - 5 to 15 minutes: reduced freshness.
-    - Older than 15 minutes: ignored for live signal.
-    - Older than 24 hours: rejected as stale/cached.
-    """
-    if not published_ts:
-        return 60, 0, True
-
-    try:
-        published_ts = int(published_ts)
-    except (TypeError, ValueError):
-        return 60, 0, True
-
-    age = now_ts - published_ts
-
-    # Allow small future skew from RSS providers; reject unrealistic future dates.
-    if age < 0:
-        if abs(age) <= 7200:
-            age = 0
-        else:
-            return 0, age, False
-
-    # Reject old cached feed items.
-    if age > 86400:
-        return 0, age, False
-
-    # Full freshness for latest market news.
-    if age <= 300:
-        return 100, age, True
-
-    # Reduced freshness from 5 to 15 minutes.
-    if age <= 1800:
-        return 35, age, True
-
-    return 0, age, False
-
-
-def _remember_news(items: list[dict], instrument: str, max_age: int) -> list[dict]:
-    _news_db_init()
-    now_ts = int(time.time())
-    scored: list[dict] = []
-    try:
-        con = sqlite3.connect(NEWS_DB_FILE)
-    except Exception as e:
-        logger.warning(f"news db open failed: {e}")
-        con = None
-    for item in items:
-        headline = item["headline"][:500]
-        published_ts = item.get("published_ts") or now_ts  # some feeds omit pubdate; treat as fetched-now but low confidence
-        sentiment, impact, reasons = _headline_score(headline)
-        freshness, age, fresh_ok = _freshness_score(published_ts, now_ts, max_age)
-        relevance = _news_relevance(headline, instrument)
-        confidence = int(max(0, min(100, abs(sentiment) * 45 + impact * 0.25 + freshness * 0.20 + relevance * 0.20)))
-        row = {
-            **item,
-            "headline": headline,
-            "published_ts": int(published_ts),
-            "age_seconds": age,
-            "is_fresh": fresh_ok,
-            "sentiment_score": round(sentiment, 3),
-            "impact_score": impact,
-            "freshness_score": freshness,
-            "relevance_score": relevance,
-            "confidence_score": confidence,
-            "reasons": reasons[:6],
-        }
-        scored.append(row)
-        if con:
-            try:
-                nid = hashlib.sha256((item.get("source", "") + headline).encode()).hexdigest()[:32]
-                con.execute(
-                    """INSERT OR IGNORE INTO news_items
-                    (id, source, headline, link, published_ts, fetched_ts, instrument, sentiment_score,
-                     impact_score, freshness_score, relevance_score, confidence_score, reasons)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (nid, item.get("source", ""), headline, item.get("link", ""), int(published_ts), now_ts,
-                     instrument.upper(), row["sentiment_score"], impact, freshness, relevance, confidence, json.dumps(row["reasons"]))
-                )
-            except Exception as e:
-                logger.debug(f"news remember ignore: {e}")
-    if con:
-        try:
-            # keep db small
-            con.execute("DELETE FROM news_items WHERE fetched_ts < ?", (now_ts - 7 * 86400,))
-            con.commit(); con.close()
-        except Exception:
-            pass
-    return scored
-
-
-async def _fetch_free_news(instrument: str, max_age: int) -> tuple[list[dict], list[str]]:
-    errs: list[str] = []
-    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-    # Add targeted Google query per instrument to improve relevance.
-    sources = list(_FREE_NEWS_SOURCES)
-    key = instrument.upper()
-    sources.insert(0, (f"google_{key.lower()}", f"https://news.google.com/rss/search?q={key}%20market%20India%20when:10m&hl=en-IN&gl=IN&ceid=IN:en"))
-    all_items: list[dict] = []
-    async with http_client(timeout=8, headers={"User-Agent": ua, "Accept": "application/rss+xml, application/xml, text/xml, */*"}) as c:
-        for src, url in sources:
-            try:
-                r = await c.get(url, follow_redirects=True)
-                if r.status_code == 200 and r.text:
-                    all_items.extend(_extract_rss_items(r.text, src))
-                else:
-                    errs.append(f"{src}:HTTP {r.status_code}")
-            except httpx.HTTPError as e:
-                errs.append(f"{src}:{type(e).__name__}")
-    # de-duplicate by normalized headline
-    dedup = {}
-    for it in all_items:
-        k = re.sub(r"\W+", "", it["headline"].lower())[:120]
-        dedup.setdefault(k, it)
-    return list(dedup.values()), errs
-
-
-def _aggregate_scored_news(rows: list[dict], require_fresh: bool = True) -> dict:
-    usable = [r for r in rows if (r.get("is_fresh") or not require_fresh) and r.get("relevance_score", 0) >= 20]
-    weighted_sum = 0.0
-    weight_total = 0.0
-    for r in usable:
-        w = max(1, r.get("impact_score", 0)) * max(1, r.get("freshness_score", 0)) * max(1, r.get("relevance_score", 0)) / 10000
-        if abs(r.get("sentiment_score", 0)) > 0:
-            weighted_sum += r["sentiment_score"] * w
-            weight_total += w
-    final = weighted_sum / weight_total if weight_total else 0.0
-    coverage = min(100, len(usable) * 20)
-    impact = int(max([r.get("impact_score", 0) for r in usable], default=0))
-    confidence = int(max(0, min(100, abs(final) * 55 + coverage * 0.25 + impact * 0.20)))
-    bias = "BULLISH" if final >= 0.15 else "BEARISH" if final <= -0.15 else "NEUTRAL"
-    return {
-        "bias": bias,
-        "sentiment_score": round(final, 3),
-        "confidence": confidence,
-        "coverage": coverage,
-        "max_impact_score": impact,
-        "fresh_count": len([r for r in rows if r.get("is_fresh")]),
-        "usable_count": len(usable),
-        "items": sorted(usable, key=lambda x: (x.get("confidence_score", 0), x.get("freshness_score", 0)), reverse=True)[:12],
-    }
-
-
-@app.post("/news/sentiment")
-async def news_sentiment(req: NewsSentimentRequest):
-    key = req.instrument.upper()
-    max_age = max(60, min(1800, int(req.max_age_seconds or NEWS_MAX_AGE_SECONDS)))
-    now = time.monotonic()
-    hit = _news_cache.get(f"{key}:{max_age}")
-    if hit and hit[0] > now and not req.force_refresh:
-        return {**hit[1], "cached": True}
-    raw_items, errs = await _fetch_free_news(key, max_age)
-    scored = _remember_news(raw_items, key, max_age)
-    agg = _aggregate_scored_news(scored, require_fresh=True)
-    payload = {
-        "ok": True,
-        "source_mode": "free_rss_fresh_only",
-        "instrument": key,
-        "max_age_seconds": max_age,
-        "sentiment_score": agg["sentiment_score"],
-        "bias": agg["bias"],
-        "confidence": agg["confidence"],
-        "coverage": agg["coverage"],
-        "impact_score": agg["max_impact_score"],
-        "fresh_count": agg["fresh_count"],
-        "usable_count": agg["usable_count"],
-        "total_seen": len(scored),
-        "headlines": [r["headline"] for r in agg["items"]],
-        "items": agg["items"],
-        "error": "; ".join(errs) if errs and not scored else None,
-        "fetched_at": int(time.time()),
-        "cached": False,
-        "rule": "Only news within max_age_seconds is allowed to affect the signal. Old news is stored but ignored.",
-    }
-    _news_cache[f"{key}:{max_age}"] = (now + NEWS_TTL, payload)
-    return payload
-
-
-@app.get("/news/memory")
-async def news_memory(limit: int = 50, fresh_only: bool = False):
-    _news_db_init()
-    now_ts = int(time.time())
-    try:
-        with sqlite3.connect(NEWS_DB_FILE) as con:
-            con.row_factory = sqlite3.Row
-            where = "WHERE published_ts >= ?" if fresh_only else ""
-            params = (now_ts - NEWS_MAX_AGE_SECONDS,) if fresh_only else ()
-            rows = con.execute(f"SELECT * FROM news_items {where} ORDER BY fetched_ts DESC LIMIT ?", (*params, max(1, min(200, limit)))).fetchall()
-            return {"ok": True, "db": NEWS_DB_FILE, "count": len(rows), "items": [dict(r) for r in rows]}
-    except Exception as e:
-        return {"ok": False, "error": str(e), "db": NEWS_DB_FILE}
-
-class TelegramNewsRequest(BaseModel):
-    channel: str
-
-@app.post("/news/telegram")
-async def news_telegram(req: TelegramNewsRequest):
-    channel = (req.channel or "").lstrip("@").strip()
-    if not channel:
-        return {"ok": False, "error": "channel name required"}
-    now = time.monotonic()
-    hit = _tg_cache.get(channel)
-    if hit and hit[0] > now:
-        return {**hit[1], "cached": True}
-    url = f"https://t.me/s/{channel}"
-    headers = {"User-Agent": _YAHOO_UA, "Accept": "text/html,*/*"}
-    try:
-        async with http_client(timeout=10, follow_redirects=True, headers=headers) as c:
-            r = await c.get(url)
-    except httpx.HTTPError as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "channel": channel}
-    if r.status_code != 200:
-        return {"ok": False, "error": f"HTTP {r.status_code}", "channel": channel}
-    raw_msgs = re.findall(
-        r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>',
-        r.text, re.DOTALL
-    )
-    if not raw_msgs:
-        return {
-            "ok":      False,
-            "channel": channel,
-            "error":   "no messages parsed",
-            "html_size": len(r.text),
-        }
-    headlines: list[str] = []
-    for body in raw_msgs[-30:]:
-        clean = re.sub(r"<br\s*/?>", " ", body, flags=re.I)
-        clean = re.sub(r"<[^>]+>", " ", clean)
-        clean = re.sub(r"&[a-z]+;", " ", clean)
-        clean = re.sub(r"\s+", " ", clean).strip()
-        if clean and len(clean) >= 10:
-            headlines.append(clean[:280])
-    score, matched = 0.0, 0
-    for h in headlines:
-        words = set(w.lower() for w in re.findall(r"[A-Za-z]+", h))
-        b = len(words & _BULL_WORDS)
-        s = len(words & _BEAR_WORDS)
-        if b or s:
-            matched += 1
-            score += (b - s) / max(b + s, 1)
-    sentiment = round(score / matched, 3) if matched else 0.0
-    payload = {
-        "ok":              True,
-        "channel":         channel,
-        "sentiment_score": sentiment,
-        "headlines":       headlines[-10:],
-        "count":           len(headlines),
-        "matched":         matched,
-        "fetched_at":      int(time.time()),
-        "cached":          False,
-    }
-    _tg_cache[channel] = (now + TG_TTL, payload)
-    return payload
-
-
 # ========================= ADVANCED SIGNAL ENGINE =========================
-# Senior-dev note:
-# News is treated as a confirmation layer only. The execution decision is based on
-# weighted consensus: technicals 60%, news 20%, global/risk context 10%, VIX 10%.
-# This prevents the bot from buying options just because a headline looks bullish.
-
-_HIGH_IMPACT_TERMS = {
-    "rbi", "fed", "inflation", "cpi", "rate", "rates", "policy", "repo", "war",
-    "election", "budget", "crude", "oil", "dollar", "usd", "yield", "yields",
-    "fii", "dii", "banknifty", "nifty", "sensex", "global", "gift", "sgx",
-}
-_BULL_PHRASES = {
-    "rate cut": 0.35, "beats estimates": 0.35, "strong earnings": 0.30,
-    "record high": 0.25, "fii buying": 0.30, "dii buying": 0.20,
-    "crude falls": 0.20, "dollar weakens": 0.15, "inflation cools": 0.25,
-    "positive global cues": 0.25, "gift nifty up": 0.20,
-}
-_BEAR_PHRASES = {
-    "rate hike": -0.35, "misses estimates": -0.35, "weak earnings": -0.30,
-    "fii selling": -0.30, "crude rises": -0.20, "dollar strengthens": -0.15,
-    "inflation rises": -0.25, "negative global cues": -0.25, "gift nifty down": -0.20,
-    "war escalates": -0.35, "sell off": -0.35, "selloff": -0.35,
-}
 
 class AdvancedSignalRequest(BaseModel):
     session_id: str
@@ -1670,27 +1209,6 @@ def _macd(values: list[float]) -> dict:
     hist = macd_line - signal if signal is not None else None
     return {"macd": round(macd_line, 4), "signal": round(signal, 4) if signal is not None else None, "histogram": round(hist, 4) if hist is not None else None}
 
-
-
-# Legacy headline aggregation is intentionally bypassed. The production news layer
-# above already handles freshness, relevance, impact, confidence and SQLite memory.
-async def _advanced_news_context(instrument: str) -> dict:
-    base = await news_sentiment(NewsSentimentRequest(instrument=instrument, max_age_seconds=NEWS_MAX_AGE_SECONDS))
-    bias = base.get("bias", "NEUTRAL")
-    return {
-        "bias": bias,
-        "sentiment_score": float(base.get("sentiment_score") or 0),
-        "confidence": int(base.get("confidence") or 0),
-        "coverage": int(base.get("coverage") or 0),
-        "impact_score": int(base.get("impact_score") or 0),
-        "fresh_count": int(base.get("fresh_count") or 0),
-        "usable_count": int(base.get("usable_count") or 0),
-        "headlines": list(base.get("headlines") or [])[:12],
-        "scored_items": list(base.get("items") or [])[:12],
-        "rss_error": base.get("error"),
-        "source": "free_rss_sqlite_fresh_only_no_telegram_no_claude",
-        "rule": base.get("rule"),
-    }
 
 
 def _technical_from_market(md: dict, prices: list[float]) -> dict:
@@ -1977,16 +1495,8 @@ async def advanced_signal(req: AdvancedSignalRequest):
     except Exception:
         prices = []
     technical = _technical_from_market(md, prices)
-    news = await _advanced_news_context(req.instrument)
     regime = _market_regime_score(md, technical)
 
-    # News reintegrated into the decision (previous removal was partly based on a
-    # misleading log line — the log always said "0 headlines" due to a display bug
-    # reading a nonexistent field, even when usable_count was genuinely > 0 server-
-    # side). The dynamic gate below is real: news only gets weight when there is
-    # actually fresh, relevant coverage; on a genuine no-news read it drops out
-    # entirely rather than contributing noise.
-    have_news = int(news.get("usable_count") or 0) > 0
     # VIX no longer has any standalone DIRECTIONAL term — the earlier low-VIX
     # bullish bug and the high-VIX bearish penalty (fixed above, in
     # _market_regime_score) were the same category error: treating volatility
@@ -1995,30 +1505,13 @@ async def advanced_signal(req: AdvancedSignalRequest):
     # buying expensive/volatile premiums, applied symmetrically to both
     # BUY_CE and BUY_PE rather than pushing toward one side.
     conf_penalty = regime.get("confidence_penalty", 0.0)
-    if have_news:
-        composite = (
-            technical["technical_score"] * 0.65 +
-            news["sentiment_score"] * 0.20 +
-            regime["score"] * 0.15
-        )
-        confidence = int(_clamp(
-            technical["confidence"] * 0.65 +
-            news["confidence"] * 0.20 +
-            abs(regime["score"]) * 100 * 0.15 +
-            10 - conf_penalty,
-            0, 100
-        ))
-    else:
-        composite = (
-            technical["technical_score"] * 0.85 +
-            regime["score"] * 0.15
-        )
-        confidence = int(_clamp(
-            technical["confidence"] * 0.85 +
-            abs(regime["score"]) * 100 * 0.15 +
-            10 - conf_penalty,
-            0, 100
-        ))
+    composite = technical["technical_score"] * 0.85 + regime["score"] * 0.15
+    confidence = int(_clamp(
+        technical["confidence"] * 0.85 +
+        abs(regime["score"]) * 100 * 0.15 +
+        10 - conf_penalty,
+        0, 100
+    ))
 
     composite = round(_clamp(composite, -1.0, 1.0), 3)
     # The indicator score above is shown for information. The decision comes from
@@ -2049,23 +1542,14 @@ async def advanced_signal(req: AdvancedSignalRequest):
         "confidence": confidence,
         "composite_score": composite,
         "min_confidence": req.min_confidence,
-        "weights": (
-            {"technical": 0.65, "news": 0.20, "market_regime": 0.15}
-            if have_news else
-            {"technical": 0.85, "news": 0.00, "market_regime": 0.15}
-        ),
+        "weights": {"technical": 0.85, "market_regime": 0.15},
         "chart": chart,
         "technical": technical,
-        "news": news,
         "market_regime": regime,
         "risk": {"allowed": risk_ok, "reason": risk_reason, "state": risk_engine.state()},
         "market_data": {k: md.get(k) for k in ("ltp", "open", "high", "low", "change", "vix", "momentum_5m", "source")},
         "execution_note": "Use this signal only as pre-trade confirmation. Keep separate order placement and stop-loss logic active.",
     }
-
-@app.post("/news/advanced")
-async def advanced_news(req: AdvancedSignalRequest):
-    return await _advanced_news_context(req.instrument)
 
 # ======================= END ADVANCED SIGNAL ENGINE =======================
 
@@ -3317,7 +2801,7 @@ class AnalyzerParams(BaseModel):
     change_threshold_pct: float = 0.35
     change_score: float = 0.10
 
-    # --- composite weights (no-news path; news isn't backtestable historically) ---
+    # --- composite weights ---
     technical_weight: float = 0.85
     regime_weight: float = 0.15
 
