@@ -1,10 +1,13 @@
-"""python3 -m unittest test_strategy"""
+"""Run: python -m unittest discover -s tests"""
 import asyncio
+import os
+import sys
 import unittest
 from datetime import datetime, timedelta
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import main
 import strategy
 
@@ -22,10 +25,12 @@ def flat_history(n=14):
     return [session([24000 + 60 * ((i // 6) % 2) + 10 * (i % 3) for i in range(76)]) for _ in range(n)]
 
 
-def trending(sign=1, bars=30):
+def trending(sign=1, bars=60):
+    """Climbs with regular dips back towards its average."""
+    swing = [14] * 8 + [-18] * 4 + [35]
     path, p = [24030], 24030
     for i in range(bars):
-        p += sign * (14 if i % 4 else -10)
+        p += sign * swing[i % len(swing)]
         path.append(p)
     return session(path)
 

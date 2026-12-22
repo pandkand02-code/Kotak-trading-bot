@@ -7,3 +7,7 @@ venv/
 
 # Runtime session state — contains live Kotak Auth/Sid tokens. Never commit.
 sessions.json
+
+# Open live trades and their stops. Losing this drops their protection.
+trades_state.json*
+risk_settings.json*

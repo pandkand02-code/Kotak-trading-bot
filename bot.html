@@ -230,6 +230,8 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
   </div>
 </div>
 
+<div id="lossOffBar" role="status" style="display:none;background:var(--red);color:#fff;text-align:center;font-size:12px;font-weight:700;padding:6px 10px">DAILY LOSS LIMIT IS OFF. Each trade still has its own stop loss.</div>
+
 <!-- STATS -->
 <div class="stats">
   <div class="stat"><div class="stat-l">P&L</div><div class="stat-v" id="sPnl" style="color:var(--green)">₹+0</div></div>
@@ -380,7 +382,7 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
           <span style="font-size:11px;color:var(--gold)">RSS memory only</span>
         </div>
         <div class="irow" style="margin-top:10px">
-          <span class="ilbl">Lots (<span id="lsLbl">75</span>/lot)</span>
+          <span class="ilbl">Lots (<span id="lsLbl">65</span>/lot)</span>
           <div class="lots-c">
             <button class="lots-btn" onclick="chgLots(-1)">−</button>
             <div class="lots-v" id="lotsV">1</div>
@@ -396,8 +398,11 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
           <input type="range" id="slS" min="0.5" max="5" step="0.5" value="3.5" oninput="document.getElementById('slLbl').textContent=this.value+'%'">
         </div>
         <div class="sl-row">
-          <div class="sl-hdr"><span style="color:var(--dim)">MAX DAILY LOSS</span><span style="color:var(--gold)" id="mlLbl">3%</span></div>
-          <input type="range" id="mlS" min="1" max="10" step="1" value="3" oninput="document.getElementById('mlLbl').textContent=this.value+'%'">
+          <button id="lossLimitBtn" type="button" onclick="toggleLossLimit()" aria-pressed="false"
+                  style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--green);
+                         background:transparent;color:var(--green);font-size:13px;text-align:left;cursor:pointer">
+            ☐ Turn off daily loss limit (now ON)
+          </button>
         </div>
         <div class="sl-row" style="display:flex;align-items:center;gap:8px">
           <button id="liveAutoTradeBtn" type="button" onclick="toggleLiveAutoTrade()"
@@ -494,7 +499,7 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
           <div style="font-size:10px;color:var(--dim);margin-bottom:12px" id="sessLbl">Session: —</div>
           <div style="display:flex;gap:8px;justify-content:center">
             <button class="btn btn-b btn-sm" onclick="fetchWallet()">↻ Wallet</button>
-            <button class="btn btn-b btn-sm" onclick="fetchPos()">↻ Positions</button>
+            <button class="btn btn-b btn-sm" onclick="syncLive()">↻ Positions</button>
             <button class="btn btn-r btn-sm" onclick="doLogout()">Logout</button>
           </div>
         </div>
@@ -521,6 +526,14 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
         <div style="font-size:11px"><span style="color:var(--green)" id="wLbl">0W</span><span style="color:var(--dim)">/</span><span style="color:var(--red)" id="lLbl">0L</span></div>
       </div>
       <div class="cb" id="dnPanel"><div style="text-align:center;color:var(--dim);font-size:12px;padding:12px 0">No completed trades</div></div>
+    </div>
+    <div class="card">
+      <div class="ch"><span class="ct">Kotak Positions</span></div>
+      <div class="cb" id="kPosPanel"><div style="text-align:center;color:var(--dim);font-size:12px;padding:12px 0">Log in to see Kotak positions</div></div>
+    </div>
+    <div class="card">
+      <div class="ch"><span class="ct">Kotak Order Book</span></div>
+      <div class="cb" id="kOrdPanel"><div style="text-align:center;color:var(--dim);font-size:12px;padding:12px 0">Log in to see Kotak orders</div></div>
     </div>
   </div>
 
@@ -1003,14 +1016,12 @@ async function fetchLiveMarketData(){
       log('REAL: '+G.inst+' ₹'+res.ltp.toFixed(2)+' | Chg:'+(chng>=0?'+':'')+chng.toFixed(2)+'% | VIX:'+(res.vix?res.vix.toFixed(2):'—'),'success');
       _onQuoteOk();
     } else {
-      log('Quote returned 0 — using last price.','warn');
-      G.spot[G.inst] = +(G.spot[G.inst]+(Math.random()-.49)*2).toFixed(2);
+      log('Quote returned 0 — keeping the last real price.','warn');
       buildChain();
       _onQuoteFail('empty payload');
     }
   }catch(e){
     if(e.message !== 'RATE_LIMITED'){ log('Quote fetch error: '+e.message,'error'); }
-    G.spot[G.inst] = +(G.spot[G.inst]+(Math.random()-.49)*2).toFixed(2);
     buildChain();
     _onQuoteFail(e.message || 'unknown');
   }
@@ -1196,7 +1207,7 @@ function checkDailyTelegramSummary(){
   notifyTelegram(
     `📊 <b>DAILY SUMMARY — ${today}</b>\n`+
     `Trades: ${closed.length} | Wins: ${wins} | Losses: ${losses} | Win rate: ${winRate}%\n`+
-    `Net P&L: ₹${totalPnl.toFixed(0)}\n\n`+
+    `P&L before charges: ₹${(G.account ? G.account.total : totalPnl).toFixed(0)}\n\n`+
     lines
   );
   log('📊 Daily Telegram summary sent for '+today,'info');
@@ -1391,7 +1402,7 @@ async function doS2(){
   btn.disabled=true; btn.textContent='VALIDATING...';
   log('Step 2: Validating MPIN...','info');
   try{
-    const res=await api('/auth/validate',{access_token:window._at,view_token:window._vt,view_sid:window._vs,mpin:mp});
+    const res=await api('/auth/validate',{access_token:window._at,view_token:window._vt,view_sid:window._vs,mpin:mp,ucc:document.getElementById('uccC').value.trim()});
     if(res.success){
       try{
         localStorage.setItem('nexus_session', JSON.stringify({
@@ -1417,13 +1428,14 @@ function activateSession(sid, restored){
   document.getElementById('aDot').className='dot on';
   document.getElementById('aLbl').textContent='LIVE';
   log((restored?'↻ Session restored':'✓ Authenticated')+': '+sid,'success');
-  fetchWallet(); fetchPos();
+  fetchWallet(); syncLive();
   clearInterval(G.liveDataInterval);
   startLiveFeed();
 }
 
 function doLogout(){
-  G.sid=null;
+  G.sid=null; G.account=null; G.open=G.open.filter(t=>t.isPaper); G.done=G.done.filter(t=>t.isPaper);
+  render(); stats();
   try{ localStorage.removeItem('nexus_session'); }catch(_){}
   G.orderAuthVerified=false;
   G.liveAutoTrade=false;
@@ -1465,56 +1477,77 @@ async function fetchWallet(){
   }catch(e){log('Wallet error: '+e.message,'error');}
 }
 
-async function fetchPos(){
-  if(!G.sid) return;
-  try{
-    const d=await api('/positions',{session_id:G.sid});
-    if(d?.data){
-      log('Positions: '+d.data.length+' entries','info');
-      // Real P&L, sourced directly from Kotak's own position amounts. Confirmed
-      // exact match against the Kotak app's own displayed P&L: sellAmt - buyAmt.
-      // This replaces the bot's own internal entry/exit-price tracking, which was
-      // shown to diverge significantly (₹-845 bot estimate vs ₹-1,885 real Kotak
-      // P&L for the same day's trades on one contract) — likely because limit-
-      // order fills differ from the price recorded at signal-time, and the
-      // internal estimate never subtracted brokerage/STT/GST.
-      let realizedTotal = 0;
-      let hasOpenLegs = false;
-      d.data.forEach(p=>{
-        const buyAmt  = parseFloat(p.buyAmt  || 0);
-        const sellAmt = parseFloat(p.sellAmt || 0);
-        const flBuyQty  = parseFloat(p.flBuyQty  || 0);
-        const flSellQty = parseFloat(p.flSellQty || 0);
-        realizedTotal += (sellAmt - buyAmt);
-        // If a leg is still open (flBuyQty != flSellQty), sellAmt-buyAmt mixes
-        // realized P&L with the open portion's cost basis — flag as approximate
-        // until Kotak reports it fully squared (sqrFlg 'Y' / matched quantities).
-        if(flBuyQty !== flSellQty) hasOpenLegs = true;
-      });
-      G.realPnl = realizedTotal;
-      G.realPnlApprox = hasOpenLegs;
-      const pnlEl = document.getElementById('sPnl');
-      if(pnlEl){
-        pnlEl.textContent = '₹'+(realizedTotal>=0?'+':'')+realizedTotal.toFixed(0)+(hasOpenLegs?'*':'');
-        pnlEl.style.color = realizedTotal>=0 ? 'var(--green)' : 'var(--red)';
-        pnlEl.title = hasOpenLegs
-          ? 'Includes an open leg — approximate until fully squared off'
-          : 'Real P&L from Kotak (matches broker app)';
+// Live trades, positions, orders and P&L all come from the server, which reads
+// them from Kotak. The page only displays them, so it can be closed or reloaded
+// without affecting open trades.
+G.account = null; G.accountAt = 0; G._syncing = false; G._syncTimer = null;
+const seenAlerts = new Set();
+
+async function syncLive(){
+  clearTimeout(G._syncTimer);
+  if(!G.sid){ return; }
+  if(!G._syncing){
+    G._syncing = true;
+    const sid = G.sid;
+    try{
+      const r = await api('/live/state',{session_id:sid});
+      if(sid === G.sid){
+        applyLive(r);
+        G._syncErr = '';
       }
-      // Sync this real number to the risk engine so the 20%/30% caps evaluate
-      // against actual Kotak P&L, not the client's own (less accurate) estimate.
-      if(G.sid){
-        try{
-          const rs = await api('/risk/sync',{realised_pnl: realizedTotal});
-          const st = rs.state || {};
-          if(st.halted && G.botOn){
-            log('🛑 RISK ENGINE HALTED (real P&L sync): '+st.halted_reason,'error');
-            stopBot();
-          }
-        }catch(_){}
-      }
-    }
-  }catch{}
+    }catch(e){
+      if(G._syncErr !== e.message) log('Kotak sync error: '+e.message,'error');
+      G._syncErr = e.message;
+    }finally{ G._syncing = false; }
+    render(); stats(); renderKotak();
+  }
+  clearTimeout(G._syncTimer);
+  if(G.sid) G._syncTimer = setTimeout(syncLive, G.open.some(t=>!t.isPaper) ? 1000 : 3000);
+}
+
+function applyLive(r){
+  const clock = ts => new Date(ts*1000).toLocaleTimeString('en-IN',{hour12:false,timeZone:'Asia/Kolkata'});
+  const conv = t => ({
+    id:t.id, symbol:t.symbol, side:t.side, qty:t.qty, isPaper:false, state:t.state,
+    entryPrice:t.entry_price, currentLTP:t.ltp || t.entry_price, tp:t.tp, sl:t.sl,
+    pnl:t.pnl, pnlPct:t.entry_price && t.qty ? t.pnl/(t.entry_price*t.qty)*100 : 0,
+    exitPrice:t.exit_price.toFixed(2), status:t.pnl>0?'WIN':'LOSS', reason:t.reason,
+    priceStale:t.price_stale, entry:clock(t.created_at), exitTime:t.closed_at?clock(t.closed_at):''
+  });
+  G.open = [...G.open.filter(t=>t.isPaper), ...r.active.map(conv)];
+  G.done = [...G.done.filter(t=>t.isPaper), ...r.done.map(conv)];
+  (r.alerts||[]).forEach(a=>{
+    if(seenAlerts.has(a.id)) return;
+    seenAlerts.add(a.id); log(a.text, a.level);
+  });
+  const accErr = r.account && !r.account.ok ? r.account.error : '';
+  if(accErr && accErr !== G._accErr) log(accErr,'error');
+  G._accErr = accErr;
+  if(r.account && r.account.ok){ G.account = r.account; G.accountAt = Date.now(); }
+  if(r.risk){ G.risk = r.risk; renderLossLimit(); }
+  if(r.risk && r.risk.halted && G.botOn){
+    log('🛑 RISK ENGINE HALTED: '+r.risk.halted_reason,'error');
+    stopBot();
+  }
+}
+
+function esc(v){ return String(v ?? '').replace(/[&<>"']/g, c=>'&#'+c.charCodeAt(0)+';'); }
+
+function renderKotak(){
+  const a = G.account;
+  const none = msg => `<div style="text-align:center;color:var(--dim);font-size:12px;padding:12px 0">${msg}</div>`;
+  const row = (left,sub,right,rsub,color) => `<div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #11224033"><div><div style="font-size:12px">${left}</div><div style="font-size:10px;color:var(--dim)">${sub}</div></div><div style="text-align:right"><div style="font-size:13px;font-weight:700;color:${color}">${right}</div><div style="font-size:10px;color:var(--dim)">${rsub}</div></div></div>`;
+  const pc = v => v>=0?'var(--green)':'var(--red)';
+  document.getElementById('kPosPanel').innerHTML = !a ? none('Log in to see Kotak positions') :
+    !a.positions.length ? none('No positions today') :
+    a.positions.map(p=>row(esc(p.symbol), `Net ${p.net_qty}${p.net_qty?' @ ₹'+p.avg_price.toFixed(2):' (closed)'}`,
+      p.priced?'₹'+p.pnl.toFixed(2):'—', p.net_qty?(p.ltp?'LTP ₹'+p.ltp.toFixed(2):'no price'):'booked', pc(p.pnl))).join('');
+  document.getElementById('kOrdPanel').innerHTML = !a ? none('Log in to see Kotak orders') :
+    !a.orders ? none('Kotak order book could not be read') :
+    !a.orders.length ? none('No orders today') :
+    a.orders.map(o=>row(esc(o.symbol), `${o.side==='B'?'BUY':'SELL'} ${o.filled}/${o.qty} · ${esc(o.time)}`,
+      '₹'+(o.filled?o.avg:o.price).toFixed(2), esc(o.reason||o.status),
+      o.state==='rejected'?'var(--red)':o.state==='filled'?'var(--green)':'var(--bright)')).join('');
 }
 
 function bs(S,K,T,sig,r,type){
@@ -1581,7 +1614,7 @@ function entryWindowAllowed(){
 }
 
 G.lastChainFetch = 0;
-G.chainTtlMs     = 10000;
+G.chainTtlMs     = 1900;
 G.chainBusy      = false;
 G.chainExpiry    = '';
 
@@ -1758,18 +1791,25 @@ async function buildChain(){
   }
   if(G.chainBusy){ _renderChain(); return; }
   G.chainBusy = true;
+  const inst = G.inst;
   try{
-    const r = await api('/chain/atm', {session_id:G.sid, instrument:G.inst, spot:G.spot[G.inst]||0, n_strikes:5});
-    if(r && r.success && Array.isArray(r.strikes) && r.strikes.length){
+    const r = await api('/chain/atm', {session_id:G.sid, instrument:inst, spot:G.spot[G.inst]||0, n_strikes:5});
+    if(inst === G.inst && r && r.success && Array.isArray(r.strikes) && r.strikes.length){
       G.chain = r.strikes.map(s => ({
         strike: s.strike,
         atm:    s.atm,
         ce:     s.ce ? {ltp: +(s.ce.ltp||0), p_symbol: s.ce.p_symbol, p_trd_symbol: s.ce.p_trd_symbol, lot_size: s.ce.lot_size} : null,
         pe:     s.pe ? {ltp: +(s.pe.ltp||0), p_symbol: s.pe.p_symbol, p_trd_symbol: s.pe.p_trd_symbol, lot_size: s.pe.lot_size} : null,
       }));
+      const chainKey = inst+r.expiry+r.atm;
+      if(chainKey !== G._chainKey) log('✓ REAL chain — '+G.chain.length+' strikes around ATM '+r.atm,'success');
+      G._chainKey      = chainKey;
       G.chainExpiry    = r.expiry || '';
       G.lastChainFetch = now;
-      log('✓ REAL chain — '+G.chain.length+' strikes around ATM '+r.atm,'success');
+      if(G.selRow){
+        G.selRow = G.chain.find(x=>x.strike===G.selRow.strike) || G.selRow;
+        paintOrderPrices();
+      }
     }
   }catch(e){
     log('Chain fetch error: '+e.message,'warn');
@@ -1779,15 +1819,25 @@ async function buildChain(){
   }
 }
 
+function paintOrderPrices(){
+  const px = leg => leg && leg.ltp > 0 ? '₹'+leg.ltp.toFixed(2) : '—';
+  document.getElementById('ceLtp').textContent=px(G.selRow.ce);
+  document.getElementById('peLtp').textContent=px(G.selRow.pe);
+}
+
+// Keep the option chain as fresh as the Kotak app while it is on screen.
+setInterval(()=>{
+  if(G.sid && document.getElementById('t-chain').style.display !== 'none') buildChain();
+}, 2000);
+
 function selRow(i){
   G.selRow=G.chain[i]; buildChain();
-  const row=G.selRow,lots=G.lots,lsz=LS[G.inst];
+  const row=G.selRow,lots=G.lots,lsz=row.ce?.lot_size||row.pe?.lot_size||LS[G.inst];
   const tp=parseFloat(document.getElementById('tpS').value);
   const sl=parseFloat(document.getElementById('slS').value);
   document.getElementById('oStrike').textContent=row.strike;
-  document.getElementById('ceLtp').textContent='₹'+row.ce.ltp;
+  paintOrderPrices();
   document.getElementById('ceIv').textContent='IV: —%';
-  document.getElementById('peLtp').textContent='₹'+row.pe.ltp;
   document.getElementById('peIv').textContent='IV: —%';
   document.getElementById('oSumm').textContent=`${lots}L × ${lsz} = ${lots*lsz} qty | TP:${tp}% SL:${sl}%`;
   const ai=document.getElementById('aiRec');
@@ -2012,91 +2062,58 @@ function chgLots(d){G.lots=Math.max(1,Math.min(10,G.lots+d));document.getElement
 
 async function placeOrder(side,rowOvr,lotsOverride){
   const row=rowOvr||G.selRow; if(!row){log('Select a strike.','warn');return;}
+  if(G._placing){log('An order is already being sent.','warn');return;}
   const activeLots = lotsOverride || G.lots;
-  const tid='T'+Date.now();
+  const tpPct = parseFloat(document.getElementById('tpS').value);
+  const slPct = parseFloat(document.getElementById('slS').value);
 
-  let resolved = null;
-  if(G.sid){
-    log('STEP 1/5 resolve_strike → '+G.inst+' '+row.strike+side+' …','info');
-    try{
-      resolved = await api('/chain/resolve_strike',{session_id:G.sid, instrument:G.inst, strike:row.strike, side});
-      if(!resolved.ok){
-        log('STEP 1/5 FAIL — resolve_strike: '+(resolved.error||'?'),'error');
-        return;
-      }
-      log('STEP 1/5 OK — ts='+resolved.p_trd_symbol+' p_sym='+resolved.p_symbol+' ltp=₹'+resolved.ltp,'success');
-    }catch(e){log('STEP 1/5 ERR — '+e.message,'error'); return;}
+  if(G.sid && G.quoteStale){
+    log('🛑 ORDER BLOCKED — quote stream stale, refusing to act on old prices.','error');
+    return;
   }
-  
-  const ltp        = resolved ? resolved.ltp                          : parseFloat(side==='CE'?row.ce.ltp:row.pe.ltp);
-  const realSymbol = resolved ? resolved.p_trd_symbol                 : (G.inst+row.strike+side);
-  const pSymbol    = resolved ? resolved.p_symbol                     : null;
-  const exchSeg    = resolved ? (resolved.exchange_segment || 'nse_fo'): (G.inst==='SENSEX'?'bse_fo':'nse_fo');
-  // Use the REAL lot size from resolve_strike's scrip-master lookup, not the
-  // hardcoded LS table below — that table went stale (NIFTY listed as 75, but
-  // the exchange's actual current lot size is 65 as of late 2026, confirmed
-  // from real Kotak position data). Using the wrong lot size here didn't just
-  // mis-display P&L, it sent the WRONG ORDER QUANTITY to Kotak on every manual
-  // trade. LS is now only a last-resort fallback for the rare case there's no
-  // session yet to resolve the real value from.
-  const lotSize = (resolved && resolved.lot_size) ? resolved.lot_size : LS[G.inst];
-  const qty = activeLots * lotSize;
-  const tp = +(ltp*(1+parseFloat(document.getElementById('tpS').value)/100)).toFixed(2);
-  const sl = +(ltp*(1-parseFloat(document.getElementById('slS').value)/100)).toFixed(2);
+  G._placing = true;
+  try{
+    if(G.sid && G.orderAuthVerified){
+      log(`Sending BUY ${activeLots} lot(s) ${G.inst} ${row.strike}${side} …`,'trade');
+      const r = await api('/live/enter',{session_id:G.sid, instrument:G.inst, strike:row.strike,
+                                         side, lots:activeLots, tp_pct:tpPct, sl_pct:slPct});
+      if(!r.success){ log('✗ Order not placed: '+(r.error||'unknown'),'error'); return; }
+      log('✓ Kotak accepted the order for '+r.trade.symbol+'. Waiting for the fill.','success');
+      G.selRow=null;
+      document.getElementById('orderBox').style.display='none';
+      gt('orders'); syncLive();
+      return;
+    }
+    await placePaper(side,row,activeLots,tpPct,slPct);
+  }catch(e){
+    log('✗ Order request failed: '+e.message+'. Check the Kotak order book below before trying again.','error');
+    syncLive();
+  }finally{ G._placing = false; }
+}
 
+async function placePaper(side,row,lots,tpPct,slPct){
+  let leg = null;
   if(G.sid){
-    try{
-      const rc=await api('/risk/check',{required_margin: ltp*qty});
-      if(!rc.allowed){
-        log('STEP 2/5 BLOCK — risk engine: '+rc.reason,'error');
-        return;
-      }
-      log('STEP 2/5 OK — risk_check passed (need ₹'+(ltp*qty).toFixed(0)+')','info');
-    }catch(e){log('STEP 2/5 WARN — risk check error: '+e.message,'warn');}
-  }
-
-  log(`STEP 3/5 sending to Kotak: BUY ${qty}×${realSymbol} @ MKT | Entry ₹${ltp.toFixed(2)} | TP:${tp} SL:${sl}`,'trade');
-  let liveOrdNo = null;
-  if(G.sid && !G.orderAuthVerified){
-    log('🛑 LIVE TRADE BLOCKED — order auth not verified. Run TEST ORDER once (LOG tab) to unlock. Tracking as PAPER trade.','error');
-  } else if(G.sid && G.quoteStale){
-    log('🛑 LIVE TRADE BLOCKED — quote stream stale, refusing to act on old prices.','error');
-  } else if(G.sid){
-    try{
-      const res=await api('/orders/place',{session_id:G.sid,trading_symbol:realSymbol,transaction_type:'B',quantity:String(qty),order_type:'MKT',exchange_segment:exchSeg,product:'NRML',lot_size:lotSize});
-      log('STEP 4/5 Kotak responded — stat='+(res.stat||'?')+' stCode='+(res.stCode||'-')+' ordNo='+(res.nOrdNo||'-'),'info');
-      if(res.stat==='Ok'){
-        liveOrdNo = res.nOrdNo;
-        log('STEP 5/5 ✓ Order placed! OrdNo: '+res.nOrdNo,'success');
-      } else {
-        const code = res.stCode || res.errCode || res.code;
-        const msg  = res.emsg || res.errMsg || res.message || res.error || 'unknown';
-        log('STEP 5/5 ✗ Order error '+(code?'['+code+'] ':'')+msg,'error');
-        return;
-      }
-    }catch(e){log('STEP 5/5 ✗ Order failed: '+e.message,'error'); return;}
-  }else log('[NO KOTAK SESSION] Tracked locally.','warn');
-
+    log('Order auth not verified, so this is a PAPER trade. Run TEST ORDER once (LOG tab) to unlock live orders.','warn');
+    leg = await api('/chain/resolve_strike',{session_id:G.sid, instrument:G.inst, strike:row.strike, side});
+    if(!leg.ok){ log('Paper trade failed: '+(leg.error||'?'),'error'); return; }
+  } else log('[NO KOTAK SESSION] Simulated trade.','warn');
+  const ltp = leg ? leg.ltp : parseFloat(side==='CE'?row.ce.ltp:row.pe.ltp);
+  const sl = +(ltp*(1-slPct/100)).toFixed(2), tp = +(ltp*(1+tpPct/100)).toFixed(2);
   const trade={
-    id:tid, symbol:realSymbol, side, qty, lots:activeLots,
-    entryPrice:ltp, currentLTP:ltp, tp, sl,
-    pnl:0, pnlPct:0,
+    id:'P'+Date.now(), symbol:leg?leg.p_trd_symbol:(G.inst+row.strike+side), side,
+    qty:lots*((leg&&leg.lot_size)||LS[G.inst]), lots, isPaper:true,
+    entryPrice:ltp, currentLTP:ltp, tp, sl, pnl:0, pnlPct:0, status:'OPEN',
     entry:new Date().toLocaleTimeString('en-IN',{hour12:false}),
-    status:'OPEN',
-    pSymbol,
-    exchSeg,
-    entryOrdNo: liveOrdNo,
-    isPaper: !liveOrdNo,
-    initialSL:   sl,
-    initialTP:   tp,
-    maxLTP:      ltp,
-    trailStage:  0
+    pSymbol:leg?leg.p_symbol:null, exchSeg:leg?leg.exchange_segment:null,
+    initialSL:sl, initialTP:tp, maxLTP:ltp, trailStage:0
   };
   G.open.push(trade); G.selRow=null;
   document.getElementById('orderBox').style.display='none';
   startMon(trade); render(); gt('orders');
 }
 
+// Paper trades only. Live trades are monitored on the server (execution.py).
 function startMon(trade){
   if(mon[trade.id]) return;
   trade._failStreak = 0;
@@ -2104,7 +2121,7 @@ function startMon(trade){
     const t=G.open.find(x=>x.id===trade.id);
     if(!t){clearInterval(mon[trade.id]);return;}
 
-    if(t.isPaper || !t.pSymbol || !G.sid){
+    if(!t.pSymbol || !G.sid){
       const drift=(Math.random()-.47)*t.entryPrice*.025;
       t.currentLTP=Math.max(.05,(t.currentLTP||t.entryPrice)+drift);
     } else {
@@ -2161,62 +2178,13 @@ function startMon(trade){
   mon[trade.id]=setInterval(poll, 3000);
 }
 
-async function exitT(trade,res,ex){
-  let exitOrdNo = null;
-  if(!trade.isPaper && G.sid && trade.symbol){
-    try{
-      const er = await api('/orders/place',{
-        session_id:G.sid, trading_symbol:trade.symbol,
-        transaction_type:'S', quantity:String(trade.qty),
-        order_type:'MKT', exchange_segment:(trade.exchSeg || 'nse_fo'), product:'NRML'
-      });
-      if(er.stat === 'Ok'){
-        exitOrdNo = er.nOrdNo;
-        log('✓ EXIT SELL placed for '+trade.symbol+' OrdNo:'+er.nOrdNo,'success');
-      } else {
-        const code = er.stCode || er.errCode || er.code;
-        const msg  = er.emsg || er.errMsg || er.message || er.error || 'unknown';
-        log('🚨 EXIT FAILED for '+trade.symbol+' ['+code+'] '+msg+' — Manual exit required.','error');
-        delete mon[trade.id];
-        startMon(trade);
-        return;
-      }
-    }catch(e){
-      log('🚨 EXIT NETWORK ERROR for '+trade.symbol+' — Manual exit required.','error');
-      delete mon[trade.id];
-      startMon(trade);
-      return;
-    }
-  }
-
+function exitT(trade,res,ex){
   const pnl=(ex-trade.entryPrice)*trade.qty;
   G.open=G.open.filter(t=>t.id!==trade.id);
-  G.done.push({...trade,exitPrice:ex.toFixed(2),pnl,status:res,exitOrdNo,exitTime:new Date().toLocaleTimeString('en-IN',{hour12:false})});
+  G.done.push({...trade,exitPrice:ex.toFixed(2),pnl,status:pnl>0?'WIN':'LOSS',exitTime:new Date().toLocaleTimeString('en-IN',{hour12:false})});
   G.pnl+=pnl;
-  log(`${res==='WIN'?'✓ TARGET':'✗ SL HIT'}: ${trade.symbol} | Exit ₹${ex.toFixed(2)} | P&L ₹${pnl.toFixed(0)}`,res==='WIN'?'success':'error');
-  if(!trade.isPaper){
-    notifyTelegram(
-      `${res==='WIN'?'🟢':'🔴'} <b>EXIT (${res})</b>\n`+
-      `${trade.symbol}\n`+
-      `Entry: ₹${trade.entryPrice} → Exit: ₹${ex.toFixed(2)}\n`+
-      `Qty: ${trade.qty} | P&L: ₹${pnl.toFixed(0)}\n`+
-      `Order#: ${exitOrdNo || 'n/a'}`
-    );
-  }
+  log(`PAPER ${res==='WIN'?'✓ TARGET':res==='LOSS'?'✗ SL HIT':'CLOSED'}: ${trade.symbol} | Exit ₹${ex.toFixed(2)} | P&L ₹${pnl.toFixed(0)}`,pnl>0?'success':'warn');
   render(); stats();
-
-  if(G.sid){
-    try{
-      const rb=await api('/risk/book',{pnl});
-      const st=rb.state||{};
-      if(st.halted){
-        log('🛑 RISK ENGINE HALTED: '+st.halted_reason,'error');
-        if(G.botOn) stopBot();
-      }
-    }catch(e){}
-    fetchWallet();
-    fetchPos();  // refresh real P&L promptly after a trade closes
-  }
 }
 
 function render(){
@@ -2224,27 +2192,30 @@ function render(){
   document.getElementById('opCnt').textContent=G.open.length;
   document.getElementById('sqBtn').disabled=G.open.length===0;
   document.getElementById('sqBtn').textContent='⚠ SQUARE OFF ALL ('+G.open.length+')';
-  op.innerHTML=G.open.length===0?'<div style="text-align:center;color:var(--dim);font-size:12px;padding:16px 0">No open positions</div>':G.open.map(t=>{const pc=(t.pnl||0)>=0?'var(--green)':'var(--red)';return`<div class="pos"><div style="display:flex;justify-content:space-between;margin-bottom:6px"><span style="color:var(--accent);font-size:13px;font-weight:700">${t.symbol}</span><span style="color:${pc};font-size:15px;font-weight:700">₹${(t.pnl||0).toFixed(0)}</span></div><div class="pos-g">${[['Entry','₹'+t.entryPrice,'var(--bright)'],['LTP','₹'+(t.currentLTP||t.entryPrice).toFixed(2),'var(--bright)'],['P&L%',(t.pnlPct||0).toFixed(2)+'%',pc],['Qty',t.qty,'var(--bright)'],['TP','₹'+t.tp,'var(--green)'],['SL','₹'+t.sl,'var(--red)']].map(([l,v,c])=>`<div class="pi"><div class="pil">${l}</div><div class="piv" style="color:${c}">${v}</div></div>`).join('')}</div></div>`}).join('');
+  op.innerHTML=G.open.length===0?'<div style="text-align:center;color:var(--dim);font-size:12px;padding:16px 0">No open positions</div>':G.open.map(t=>{const pc=(t.pnl||0)>=0?'var(--green)':'var(--red)';return`<div class="pos"><div style="display:flex;justify-content:space-between;margin-bottom:6px"><span style="color:var(--accent);font-size:13px;font-weight:700">${t.symbol}${t.isPaper?' <span style="color:var(--gold);font-size:10px">PAPER</span>':''}${!t.isPaper&&t.state!=='OPEN'?` <span style="color:var(--gold);font-size:10px">${t.state==='PENDING'?'WAITING FOR FILL':'EXITING'}</span>`:''}${t.priceStale?' <span style="color:var(--red);font-size:10px">PRICE STALE</span>':''}</span><span style="color:${pc};font-size:15px;font-weight:700">₹${(t.pnl||0).toFixed(0)}</span></div><div class="pos-g">${[['Entry','₹'+t.entryPrice,'var(--bright)'],['LTP','₹'+(t.currentLTP||t.entryPrice).toFixed(2),'var(--bright)'],['P&L%',(t.pnlPct||0).toFixed(2)+'%',pc],['Qty',t.qty,'var(--bright)'],['TP','₹'+t.tp,'var(--green)'],['SL','₹'+t.sl,'var(--red)']].map(([l,v,c])=>`<div class="pi"><div class="pil">${l}</div><div class="piv" style="color:${c}">${v}</div></div>`).join('')}</div></div>`}).join('');
   const wins=G.done.filter(t=>t.status==='WIN').length;
   document.getElementById('dnCnt').textContent=G.done.length;
   document.getElementById('wLbl').textContent=wins+'W';
   document.getElementById('lLbl').textContent=(G.done.length-wins)+'L';
   const dn=document.getElementById('dnPanel');
-  dn.innerHTML=G.done.length===0?'<div style="text-align:center;color:var(--dim);font-size:12px;padding:12px 0">No completed trades</div>':[...G.done].reverse().map(t=>`<div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid #11224033"><div><div style="font-size:12px">${t.symbol}</div><div style="font-size:10px;color:var(--dim)">${t.entry} → ${t.exitTime}</div></div><div style="text-align:right"><div style="font-size:13px;font-weight:700;color:${t.pnl>=0?'var(--green)':'var(--red)'}">₹${t.pnl.toFixed(0)}</div><div style="font-size:10px;color:${t.status==='WIN'?'var(--green)':'var(--red)'}">${t.status}</div></div></div>`).join('');
+  dn.innerHTML=G.done.length===0?'<div style="text-align:center;color:var(--dim);font-size:12px;padding:12px 0">No completed trades</div>':[...G.done].reverse().map(t=>`<div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid #11224033"><div><div style="font-size:12px">${t.symbol}${t.isPaper?' <span style="color:var(--gold);font-size:10px">PAPER</span>':''}</div><div style="font-size:10px;color:var(--dim)">${t.entry} → ${t.exitTime}${t.reason?" · "+esc(t.reason):""}</div></div><div style="text-align:right"><div style="font-size:13px;font-weight:700;color:${t.pnl>=0?'var(--green)':'var(--red)'}">₹${t.pnl.toFixed(0)}</div><div style="font-size:10px;color:${t.status==='WIN'?'var(--green)':'var(--red)'}">${t.status}</div></div></div>`).join('');
 }
 
 function stats(){
   const wins=G.done.filter(t=>t.status==='WIN').length;
   const wr=G.done.length?Math.round(wins/G.done.length*100):null;
-  // Prefer the real Kotak-sourced P&L (set by fetchPos()) once available — it's
-  // confirmed to match the broker app exactly. Fall back to the bot's own
-  // internal estimate only before the first successful /positions fetch (e.g.
-  // right at startup), since that estimate is known to diverge from the real
-  // number (doesn't include brokerage/STT/GST, and can differ from actual fills).
-  const displayPnl = (typeof G.realPnl === 'number') ? G.realPnl : G.pnl;
-  const approxFlag = G.realPnlApprox ? '*' : '';
-  document.getElementById('sPnl').textContent='₹'+(displayPnl>=0?'+':'')+displayPnl.toFixed(0)+approxFlag;
-  document.getElementById('sPnl').style.color=displayPnl>=0?'var(--green)':'var(--red)';
+  // Logged in: Kotak's booked + open P&L, the same figure the Kotak app shows.
+  // It is before brokerage and taxes. Logged out: simulated trades only.
+  const pnlEl = document.getElementById('sPnl');
+  const a = G.account;
+  const val = G.sid ? (a ? a.total : null) : G.pnl;
+  const old = G.sid && a && Date.now()-G.accountAt > 10000;
+  pnlEl.textContent = val===null ? '—' : '₹'+(val>=0?'+':'')+val.toFixed(0)+(old||(a&&!a.complete)?'*':'');
+  pnlEl.style.color = val===null||old ? 'var(--dim)' : val>=0 ? 'var(--green)' : 'var(--red)';
+  pnlEl.title = !G.sid ? 'Simulated trades' : !a ? 'Waiting for Kotak' :
+    old ? 'Kotak has not answered for over 10 seconds, so this may be out of date' :
+    `Booked ₹${a.realised.toFixed(2)}, open ₹${a.unrealised.toFixed(2)}, before brokerage and taxes`
+      + (a.complete ? '' : '. An open position has no price yet');
   document.getElementById('sTrades').textContent=G.done.length;
   document.getElementById('sWin').textContent=wr!==null?wr+'%':'—';
   document.getElementById('sWin').style.color=wr>=60?'var(--green)':wr!==null&&wr<40?'var(--red)':'var(--gold)';
@@ -2375,6 +2346,37 @@ function toggleBypassWindow(){
   }
 }
 
+// Checked = the daily loss limit is off. The server holds and enforces the
+// setting; this only shows it.
+G.risk = null;
+function renderLossLimit(){
+  const btn = document.getElementById('lossLimitBtn');
+  const off = !!G.risk && G.risk.loss_limit_on === false;
+  const pct = G.risk?.caps?.daily_loss_pct;
+  btn.setAttribute('aria-pressed', String(off));
+  btn.textContent = off ? '☑ DAILY LOSS LIMIT OFF — tap to turn it back on'
+                        : `☐ Turn off daily loss limit (now ON${pct ? ', stops new trades at -'+pct+'%' : ''})`;
+  btn.style.background = off ? 'var(--red)' : 'transparent';
+  btn.style.color = off ? '#fff' : 'var(--green)';
+  btn.style.borderColor = off ? 'var(--red)' : 'var(--green)';
+  document.getElementById('lossOffBar').style.display = off ? 'block' : 'none';
+}
+async function toggleLossLimit(){
+  if(!G.sid){ log('Log in first to change the daily loss limit.','warn'); return; }
+  if(!G.risk) return;
+  const enabled = G.risk.loss_limit_on === false;
+  const btn = document.getElementById('lossLimitBtn');
+  btn.disabled = true;
+  try{
+    const r = await api('/risk/loss_limit',{session_id:G.sid, enabled});
+    G.risk = r.state;
+    log(enabled ? 'Daily loss limit is ON again.' : '⚠ Daily loss limit is OFF. Each trade still has its own stop loss.', enabled?'success':'warn');
+  }catch(e){ log('Daily loss limit NOT changed: '+e.message,'error'); }
+  btn.disabled = false;
+  renderLossLimit();
+}
+api('/risk/state',{},'GET').then(s=>{ G.risk = s; renderLossLimit(); }).catch(()=>{});
+
 function _renderLiveAutoTradeBtn(){
   const btn = document.getElementById('liveAutoTradeBtn');
   if(!btn) return;
@@ -2436,7 +2438,6 @@ async function startBot(){
     const mkt=marketStatus();
     if(!mkt.open){
       await fetchWallet().catch(()=>{});
-      await fetchPos().catch(()=>{});
       return;
     }
 
@@ -2497,7 +2498,9 @@ async function dispatchAutoTrade(){
       instrument:G.inst,
       min_confidence:60,
       dry_run:!liveMode,
-      bypass_time_check:G.debugBypassWindow
+      bypass_time_check:G.debugBypassWindow,
+      tp_pct:parseFloat(document.getElementById('tpS').value),
+      sl_pct:parseFloat(document.getElementById('slS').value)
     });
 
     // Only re-arm the cooldown when a trade actually executed (live or a
@@ -2512,55 +2515,9 @@ async function dispatchAutoTrade(){
 
     const msg = JSON.stringify(r);
     if(r.success && liveMode && r.stage === 'live_order'){
-      log('✓ LIVE TRADE EXECUTED → '+msg.substring(0,280),'success');
-      // Previously a successful live order was only logged — never added to G.open
-      // or handed to startMon() for TP/SL monitoring. That meant a real fill would
-      // be invisible in the UI (TRADES/OPEN counters, Orders tab) and never
-      // auto-exit on stop-loss/take-profit. Register it the same way the manual
-      // BUY CE/PE flow does.
-      try{
-        const sel = r.selected || {};
-        const entryPrice = Number(sel.ltp) || 0;
-        const tpPctEl = document.getElementById('tpS');
-        const slPctEl = document.getElementById('slS');
-        const tpPct = r.tp_pct ? r.tp_pct : tpPctEl ? parseFloat(tpPctEl.value) : 30;
-        const slPct = r.sl_pct ? r.sl_pct : slPctEl ? parseFloat(slPctEl.value) : 30;
-        const tp = +(entryPrice * (1 + tpPct / 100)).toFixed(2);
-        const sl = +(entryPrice * (1 - slPct / 100)).toFixed(2);
-        const trade = {
-          id: 'T' + Date.now(),
-          symbol: sel.p_trd_symbol || 'UNKNOWN',
-          side: (r.signal && r.signal.option_side) || 'CE',
-          qty: sel.qty || 0,
-          lots: sel.lots || 0,
-          entryPrice, currentLTP: entryPrice, tp, sl,
-          pnl: 0, pnlPct: 0,
-          entry: new Date().toLocaleTimeString('en-IN',{hour12:false}),
-          status: 'OPEN',
-          pSymbol: sel.p_symbol || null,
-          exchSeg: (r.chain && r.chain.fo_segment) || 'nse_fo',
-          entryOrdNo: (r.order_result && r.order_result.nOrdNo) || null,
-          isPaper: false,
-          initialSL: sl, initialTP: tp,
-          maxLTP: entryPrice, trailStage: 0,
-          autoTrade: true,
-        };
-        G.open.push(trade);
-        startMon(trade);
-        render();
-        log('Position registered for monitoring: '+trade.symbol+' TP:'+tp+' SL:'+sl,'info');
-        notifyTelegram(
-          `🟢 <b>ENTRY</b>\n`+
-          `${trade.symbol}\n`+
-          `Side: BUY ${trade.side} | Qty: ${trade.qty} (${trade.lots} lot${trade.lots===1?'':'s'})\n`+
-          `Entry: ₹${trade.entryPrice} | TP: ₹${trade.tp} | SL: ₹${trade.sl}\n`+
-          `Order#: ${trade.entryOrdNo || 'n/a'}\n`+
-          `Time: ${trade.entry} IST`
-        );
-      }catch(regErr){
-        log('⚠ Live order placed but failed to register for monitoring: '+regErr.message+
-            ' — CHECK KOTAK DIRECTLY, this position has no automatic SL/TP.','error');
-      }
+      // The server tracks the fill and runs the stop loss and target.
+      log('✓ LIVE ORDER ACCEPTED: '+r.trade.symbol+' × '+r.trade.qty+'. Waiting for the fill.','success');
+      syncLive();
     }else if(r.success){
       log('TRADE EXECUTE DRY-RUN → '+msg.substring(0,280),'trade');
     }else{
@@ -2593,7 +2550,7 @@ G.tgChannel = '';
 function setTgChannel(){}
 
 async function cycle(){
-  if(G.sid){await fetchWallet();await fetchPos();}
+  if(G.sid){await fetchWallet();}
   if(G.sid){await fetchNews().catch(()=>{});}
   await analyze();
 }
@@ -2612,11 +2569,16 @@ function stopBot(){
 }
 
 async function squareOff(){
-  for(const t of [...G.open]){
+  for(const t of G.open.filter(x=>x.isPaper)){
     clearInterval(mon[t.id]);
-    if(G.sid){try{await api('/orders/cancel',{session_id:G.sid,order_no:t.id});}catch{}}
     exitT(t,'CLOSED',t.currentLTP||t.entryPrice);
   }
+  if(!G.sid || !G.open.some(t=>!t.isPaper)) return;
+  try{
+    const r = await api('/live/exit',{session_id:G.sid});
+    log(r.success ? 'Closing '+r.closing.length+' live trade(s) …' : 'No live trades to close.','trade');
+  }catch(e){ log('🚨 SQUARE OFF FAILED: '+e.message+'. Close the position in the Kotak app.','error'); }
+  syncLive();
 }
 
 async function restoreSession(){
