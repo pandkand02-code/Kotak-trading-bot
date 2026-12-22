@@ -172,8 +172,7 @@ SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", "20"))
 
 def _sessions_save() -> None:
     try:
-        with open(SESSIONS_FILE, "w") as f:
-            json.dump(sessions, f)
+        write_json(SESSIONS_FILE, sessions)
     except OSError as e:
         logger.warning(f"sessions persist failed: {e}")
 
@@ -201,6 +200,7 @@ def _sessions_load() -> None:
 @app.on_event("startup")
 async def _on_startup():
     _sessions_load()
+    trade_manager.announce_problem()
     trade_manager.ensure_running()   # resume stops for trades left open by a restart
 
 from streamer import KotakStreamer
@@ -209,6 +209,7 @@ streamers: dict[str, KotakStreamer] = {}
 from scrip import ScripMaster
 from risk import RiskEngine
 from net import http_client
+from statefile import write_json
 from execution import TradeManager, num
 from ticks import TickRecorder
 import strategy
