@@ -1847,6 +1847,7 @@ def _market_regime_score(md: dict, technical: dict) -> dict:
 
 # ── Chart strategy (strategy.py) ─────────────────────────────────────────
 STRATEGY_PARAMS = strategy.Params()
+AUTO_MAX_LOTS = 1             # automatic trades never buy more than this
 MAX_SIGNAL_AGE_SECONDS = 90   # act only just after a candle closes, as tested
 MIN_TICKS_PER_CANDLE = 5
 _candle_cache: dict[str, dict] = {}
@@ -3007,6 +3008,11 @@ async def _execute_trade_plan(req: TradeExecuteRequest) -> dict:
     # decay and sharper price swings (especially as the session nears close),
     # since that's the day open interest is heaviest and gamma is highest near ATM.
     sel = chain["selected"]
+    if sel["lots"] > AUTO_MAX_LOTS:
+        sel["lots"] = AUTO_MAX_LOTS
+        sel["qty"] = AUTO_MAX_LOTS * int(sel["lot_size"])
+        sel["estimated_cost"] = round(sel["qty"] * sel["ltp"], 2)
+        sel["capital_utilization_pct"] = round(sel["estimated_cost"] / chain["budget"] * 100, 1)
     required = float(sel.get("estimated_cost") or 0)
     risk_ok, risk_reason = risk_engine.can_trade(required)
     if not risk_ok:

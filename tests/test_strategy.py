@@ -125,6 +125,26 @@ class Live(unittest.TestCase):
             for e in ("22-Dec-2026", "22DEC2026", str(unix), str(unix - 315511200)):
                 self.assertEqual(main._minutes_to_expiry(e), want, e)
 
+    def test_automatic_trade_buys_one_lot_with_the_charts_exits(self):
+        signal = {"success": True, "action": "BUY_CE", "option_side": "CE", "chart": {
+            "stop_points": 50, "target_points": 150, "features": {"price": 24000.0}}}
+        chain = {"success": True, "fo_segment": "nse_fo", "expiry": "", "budget": 95000.0, "selected": {
+            "strike": 24000.0, "ltp": 110.0, "lots": 13, "qty": 845, "lot_size": 65, "estimated_cost": 92950.0,
+            "p_symbol": "1", "p_trd_symbol": "NIFTYTEST"}}
+        enter = mock.AsyncMock(return_value={"success": True, "trade": {}})
+        with mock.patch.object(main, "advanced_signal", mock.AsyncMock(return_value=signal)), \
+                mock.patch.object(main, "_select_affordable_option", mock.AsyncMock(return_value=chain)), \
+                mock.patch.object(main.trade_manager, "active", lambda *a: []), \
+                mock.patch.object(main.risk_engine, "can_trade", lambda *a: (True, "")), \
+                mock.patch.object(main.trade_manager, "enter", enter):
+            r = asyncio.run(main._execute_trade_plan(main.TradeExecuteRequest(
+                session_id="s", bypass_time_check=True, tp_pct=3, sl_pct=3.5)))
+        self.assertTrue(r["success"])
+        sent = enter.await_args.kwargs
+        self.assertEqual(sent["qty"], 65)
+        self.assertGreater(sent["sl_pct"], 10)
+        self.assertGreater(sent["tp_pct"], sent["sl_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()

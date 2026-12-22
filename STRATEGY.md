@@ -36,7 +36,7 @@ Tried and switched off: fading the edges of a range (-4.6% a trade on 2017 to 20
 
 What the test cannot show: live spreads and missed fills, out-of-the-money contracts (the bot buys those when at-the-money does not fit the wallet), SENSEX, and 84 signals from 2024 onwards with no option candle to price them.
 
-**Position size matters more than the signal.** The bot puts up to 95% of the wallet in each trade. Repeating the 2024 to 2026 trades at that size wipes the wallet out. At 10% per trade it halves.
+**Position size matters more than the signal.** Automatic trades are limited to one lot (`AUTO_MAX_LOTS` in `main.py`). Repeating the 2024 to 2026 trades with 95% of the wallet in each, as the bot did before, wipes the wallet out. At 10% per trade it halves. In a small wallet even one lot can be most of the money.
 
 ## Run it
 
