@@ -110,7 +110,8 @@ def real_candles(folder: str, day: date, strike: int, side: str) -> tuple:
     return None, {}
 
 
-def trade(day: date, minutes: list, sig: dict, vol: float, options: str | None = None) -> dict | None:
+def trade(day: date, minutes: list, sig: dict, vol: float, options: str | None = None,
+          wallet: float = 0) -> dict | None:
     i = next((j for j, x in enumerate(minutes) if x[0] >= sig["features"]["minute"]), None)
     if i is None:
         return None
@@ -118,6 +119,16 @@ def trade(day: date, minutes: list, sig: dict, vol: float, options: str | None =
     up = side == "CE"
     spot = minutes[i][1]
     strike = round(spot / 50) * 50
+    if wallet:      # like the bot: the strike closest to the money that one lot can afford
+        for step in range(60):
+            k = strike + (50 if up else -50) * step
+            _, quotes = real_candles(options, day, k, side)
+            q = quotes.get(minutes[i][0])
+            if q and q[0] * LOT <= wallet * 0.95:
+                strike = k
+                break
+        else:
+            return {"skipped": True, "exit_min": minutes[i][0]}
 
     start = minutes[i][0]
     to_expiry = minutes_to_expiry(day, start)
@@ -157,11 +168,12 @@ def trade(day: date, minutes: list, sig: dict, vol: float, options: str | None =
     charges = STT_SELL * sell + EXCHANGE * (1 + GST) * (buy + sell) + STAMP_BUY * buy
     return {"day": day, "setup": sig["setup"], "side": side, "day_type": sig["day_type"], "exit": how,
             "exit_min": m, "premium": buy, "points": sell - buy - charges, "ret": (sell - buy - charges) / buy,
-            "gross": out / mid - 1, "expiry_day": to_expiry < 1440, "sl_pct": exits["sl_pct"]}
+            "gross": out / mid - 1, "expiry_day": to_expiry < 1440, "sl_pct": exits["sl_pct"],
+            "otm": abs(strike - round(spot / 50) * 50)}
 
 
 def run_day(job: tuple) -> tuple:
-    day, minutes, history, vol, params, options = job
+    day, minutes, history, vol, params, options, wallet = job
     ctx = strategy.build_context(history)
     bars, trades, free, noon, skipped = five_minute(minutes), [], 0, None, 0
     for i in range(2, len(bars) + 1):
@@ -175,7 +187,7 @@ def run_day(job: tuple) -> tuple:
         if end == 720:
             noon = sig["day_type"]
         if sig["action"] != "WAIT" and end >= free and len(trades) < params.max_trades_per_day:
-            t = trade(day, minutes, sig, vol, options)
+            t = trade(day, minutes, sig, vol, options, wallet)
             if t and t.get("skipped"):
                 skipped += 1
             elif t:
@@ -184,7 +196,8 @@ def run_day(job: tuple) -> tuple:
     return day, noon, trades, skipped
 
 
-def backtest(data: list, params, start: date, end: date, options: str | None = None) -> list:
+def backtest(data: list, params, start: date, end: date, options: str | None = None,
+             wallet: float = 0) -> list:
     bars = [five_minute(m) for _, m in data]
     closes = [m[-1][4] for _, m in data]
     jobs = []
@@ -194,7 +207,7 @@ def backtest(data: list, params, start: date, end: date, options: str | None = N
             vol = 0.05 + 0.9 * estimate_vol(closes[:i])
             if minutes_to_expiry(day, 555) < 1440:
                 vol *= 1.7        # real expiry-day options carry much higher volatility
-            jobs.append((day, minutes, bars[i - 14:i] if i >= 14 else bars[:i], vol, params, options))
+            jobs.append((day, minutes, bars[i - 14:i] if i >= 14 else bars[:i], vol, params, options, wallet))
     with Pool() as pool:
         return pool.map(run_day, jobs, chunksize=20)
 
@@ -258,8 +271,12 @@ if __name__ == "__main__":
     ap.add_argument("--setups", default=",".join(strategy.Params().setups),
                     help="comma separated, from: " + ", ".join(strategy.ALL_SETUPS))
     ap.add_argument("--options", help="folder of real option candles, one parquet per expiry")
+    ap.add_argument("--wallet", type=float, default=0,
+                    help="with --options: buy the nearest strike this many rupees can afford, not at-the-money")
     ap.add_argument("--lots", type=int, default=1)
     a = ap.parse_args()
+    if a.wallet and not a.options:
+        ap.error("--wallet needs --options")
     print("Option prices are " + ("real 1-minute candles.\n" if a.options else
           "ESTIMATED, not real history. See the note at the top of this file.\n"))
-    report(backtest(load(a.data_dir), strategy.Params(setups=tuple(a.setups.split(","))), a.start, a.end, a.options), a.lots)
+    report(backtest(load(a.data_dir), strategy.Params(setups=tuple(a.setups.split(","))), a.start, a.end, a.options, a.wallet), a.lots)

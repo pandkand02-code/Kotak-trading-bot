@@ -1913,7 +1913,7 @@ async def _chart_decision(instrument: str) -> dict:
     now = _ist_now()
 
     def wait(reason: str, base: dict | None = None) -> dict:
-        return {**(base or {"day_type": "UNKNOWN", "setup": None, "features": {}}),
+        return {**(base or {"day_type": "UNKNOWN", "setup": None, "features": {}, "checks": []}),
                 "action": "WAIT", "reason": reason}
 
     try:
@@ -2962,7 +2962,6 @@ class TradeExecuteRequest(BaseModel):
     session_id: str
     instrument: str = "NIFTY"
     min_confidence: int = 60
-    force_side: str = "AUTO"          # AUTO / CE / PE
     dry_run: bool = False             # production live by default; UI has explicit dry-run toggle
     bypass_time_check: bool = False
     allow_expiry_day: bool = False
@@ -2987,16 +2986,13 @@ async def _execute_trade_plan(req: TradeExecuteRequest) -> dict:
     ))
     if not sig.get("success"):
         return {"success": False, "stage": "signal", "error": sig.get("error"), "signal": sig}
-    forced = req.force_side.upper().strip()
-    side = None
-    if forced in ("CE", "PE"):
-        side = forced
-    elif sig.get("action") == "BUY_CE":
-        side = "CE"
-    elif sig.get("action") == "BUY_PE":
-        side = "PE"
-    else:
-        return {"success": False, "stage": "signal", "error": f"signal action is {sig.get('action')} - not tradable", "signal": sig}
+    # The chart strategy is the only thing that can open an automatic trade.
+    side = {"BUY_CE": "CE", "BUY_PE": "PE"}.get(sig.get("action"))
+    if side is None:
+        reason = (sig.get("chart") or {}).get("reason") or sig.get("action")
+        if sig.get("action") == "BLOCKED_BY_RISK":
+            reason = (sig.get("risk") or {}).get("reason")
+        return {"success": False, "stage": "signal", "error": f"no trade: {reason}", "signal": sig}
     chain = await _select_affordable_option(
         req.session_id, req.instrument, side, n_strikes=req.n_strikes,
         max_deploy_pct=req.max_deploy_pct, min_option_ltp=req.min_option_ltp,

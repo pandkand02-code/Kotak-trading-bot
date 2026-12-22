@@ -46,6 +46,7 @@ class Params:
     wild_range: float = 1.9
     # Stops and targets, in multiples of the 5-minute ATR
     stop_atr: float = 2.0
+    ema_stack: bool = True       # the 9, 20 and 50 EMAs must be in order with the trade
     target_r: float = 3.0        # target distance / stop distance
 
 
@@ -269,6 +270,64 @@ def _setup(bars: list, f: dict, ctx: Context, day: str, p: Params) -> dict | Non
     return None
 
 
+def _clock(minute: int) -> str:
+    return f"{minute // 60:02d}:{minute % 60:02d}"
+
+
+def ema_order(f: dict) -> int:
+    """1 when the 9, 20 and 50 EMAs are stacked for a rise, -1 for a fall, else 0."""
+    if f["ema9"] > f["ema20"] > f["ema50"]:
+        return 1
+    return -1 if f["ema9"] < f["ema20"] < f["ema50"] else 0
+
+
+def checks(f: dict, ctx: Context) -> list:
+    """Every technical looked at, for display. view is up, down or flat. used says
+    whether it can change the decision; the others did not help in testing."""
+    if f.get("atr") is None:
+        return []
+    price = f["price"]
+    pivot = (ctx.prev_high + ctx.prev_low + ctx.prev_close) / 3
+    levels = {"yesterday's high": ctx.prev_high, "yesterday's low": ctx.prev_low, "pivot": pivot,
+              "R1": 2 * pivot - ctx.prev_low, "S1": 2 * pivot - ctx.prev_high}
+    above = min(((v, k) for k, v in levels.items() if v > price), default=None)
+    below = max(((v, k) for k, v in levels.items() if v <= price), default=None)
+
+    def view(x):
+        return "up" if x > 0 else "down" if x < 0 else "flat"
+
+    def row(name, value, side, used):
+        return {"name": name, "value": value, "view": view(side), "used": used}
+
+    breakout = 1 if price > f["or_high"] else -1 if price < f["or_low"] else 0
+    beyond = 1 if price > ctx.prev_high else -1 if price < ctx.prev_low else 0
+    rsi_now = f["rsi"] if f["rsi"] is not None else 50.0
+    return [
+        row("Trend strength (ADX)", f"{f['adx']:.0f}", 0, True),
+        row("Straightness of move", f"{f['efficiency']:.2f}", 0, True),
+        row("EMA 9 / 20 / 50", f"{f['ema9']:.0f} / {f['ema20']:.0f} / {f['ema50']:.0f}", ema_order(f), True),
+        row("Day's average price", f"{f['twap']:.0f}", price - f["twap"], True),
+        row("Opening range", f"{f['or_low']:.0f} to {f['or_high']:.0f}", breakout, True),
+        row("Yesterday's range", f"{ctx.prev_low:.0f} to {ctx.prev_high:.0f}", beyond, True),
+        row("Day's range vs usual", f"{f['range_ratio']:.0%}", 0, True),
+        row("Volatility (ATR, 5 min)", f"{f['atr']:.0f} points", 0, True),
+        row("RSI (14)", f"{rsi_now:.0f}", 1 if rsi_now >= 55 else -1 if rsi_now <= 45 else 0, False),
+        row("MACD histogram", f"{f['macd_hist']:+.1f}", f["macd_hist"], False),
+        row("Resistance", f"{above[0]:.0f} ({above[1]})" if above else "none above", 0, False),
+        row("Support", f"{below[0]:.0f} ({below[1]})" if below else "none below", 0, False),
+    ]
+
+
+def _waiting_for(day: str, why: str, f: dict, ctx: Context) -> str:
+    if day == TREND_UP:
+        return f"Up-trend, {why}. Waiting for a dip to the 20 EMA ({f['ema20']:.0f}) or a fresh break higher"
+    if day == TREND_DOWN:
+        return f"Down-trend, {why}. Waiting for a bounce to the 20 EMA ({f['ema20']:.0f}) or a fresh break lower"
+    if day == OPENING:
+        return why
+    return f"{day.capitalize()} day, {why}. Not trading: no method tested on such days held up"
+
+
 def analyze(bars: list, ctx: Context, p: Params | None = None) -> dict:
     """Decision at the close of the latest candle.
 
@@ -278,15 +337,19 @@ def analyze(bars: list, ctx: Context, p: Params | None = None) -> dict:
     p = p or Params()
     if len(bars) < 2:
         return {"action": "WAIT", "day_type": OPENING, "day_reason": "waiting for candles",
-                "setup": None, "reason": "waiting for candles", "features": {}}
+                "setup": None, "reason": "waiting for candles", "features": {}, "checks": []}
     f = features(bars, ctx)
     day, why = classify(f, p)
     out = {"action": "WAIT", "day_type": day, "day_reason": why, "setup": None,
-           "reason": f"{day}: {why}", "features": f}
+           "reason": _waiting_for(day, why, f, ctx), "features": f, "checks": checks(f, ctx)}
     if not p.first_entry_min <= f["minute"] <= p.last_entry_min:
+        out["reason"] = f"New trades only from {_clock(p.first_entry_min)} to {_clock(p.last_entry_min)}"
         return out
     s = _setup(bars, f, ctx, day, p)
     if not s:
+        return out
+    if p.ema_stack and ema_order(f) != s["dir"]:
+        out["reason"] = f"{s['why']}, but the 9, 20 and 50 EMAs do not agree yet"
         return out
     stop = p.stop_atr * f["atr"]
     out.update(action="BUY_CE" if s["dir"] > 0 else "BUY_PE", setup=s["name"], reason=s["why"],

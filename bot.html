@@ -346,6 +346,7 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
         <div class="sig-big sig-idle" id="sigDir">IDLE</div>
         <div class="cbar"><div class="cfill" id="cFill" style="width:0%;background:var(--dim)"></div></div>
         <div style="font-size:11px;color:var(--text);margin-bottom:10px;font-style:italic" id="sigReason">Backend technical signal. Tap Analyze</div>
+        <div id="sigChecks" style="font-size:11px;margin-bottom:10px"></div>
         <div class="inds">
           <div class="ind"><span class="inl">RSI</span><span class="inv neut" id="i-RSI">—</span></div>
           <div class="ind"><span class="inl">MACD</span><span class="inv neut" id="i-MACD">—</span></div>
@@ -2276,6 +2277,35 @@ function _biasBucket(score){
 }
 
 
+// The technicals the chart strategy looked at. All text comes from the server's numbers.
+function paintChecks(chart){
+  const box = document.getElementById('sigChecks');
+  if(!box) return;
+  box.replaceChildren();
+  const list = (chart && chart.checks) || [];
+  if(!list.length) return;
+  const mark = {up:['▲','var(--green)'], down:['▼','var(--red)'], flat:['•','var(--dim)']};
+  const section = (title, rows) => {
+    const head = document.createElement('div');
+    head.textContent = title;
+    head.style.cssText = 'color:var(--dim);font-size:10px;margin:6px 0 2px';
+    box.append(head);
+    for(const c of rows){
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;justify-content:space-between;gap:8px;padding:2px 0';
+      const name = document.createElement('span'), val = document.createElement('span');
+      const [sym, color] = mark[c.view] || mark.flat;
+      name.textContent = c.name;
+      val.textContent = c.value + ' ' + sym;
+      val.style.color = c.view === 'flat' ? 'var(--text)' : color;
+      row.append(name, val);
+      box.append(row);
+    }
+  };
+  section('USED TO DECIDE', list.filter(c => c.used));
+  section('SHOWN ONLY, DID NOT HELP IN TESTING', list.filter(c => !c.used));
+}
+
 function paintAdvancedSignal(r){
   if(!r || !r.success) return;
   const dir = r.option_side || (r.action==='BUY_CE'?'CE':r.action==='BUY_PE'?'PE':'WAIT');
@@ -2285,6 +2315,7 @@ function paintAdvancedSignal(r){
   const cf=document.getElementById('cFill');
   if(cf){ cf.style.width = Math.min(100, conf)+'%'; cf.style.background = dir==='CE'?'var(--green)':dir==='PE'?'var(--red)':'var(--dim)'; }
   const sr=document.getElementById('sigReason');
+  paintChecks(r.chart);
   if(sr){ sr.textContent = `${(r.chart?.day_type || 'UNKNOWN').replace('_',' ')} · ${r.chart?.reason || r.action}`; }
   const sb=document.getElementById('sigBadge');
   if(sb){ sb.textContent = `${r.action.replace('_',' ')} · ${(r.chart?.day_type || '').replace('_',' ')}`; sb.className='badge '+(dir==='CE'?'bg':dir==='PE'?'br':'bd'); }
@@ -2521,7 +2552,7 @@ async function dispatchAutoTrade(){
     }else if(r.success){
       log('TRADE EXECUTE DRY-RUN → '+msg.substring(0,280),'trade');
     }else{
-      log('Trade execute skipped/failed → '+msg.substring(0,280),'warn');
+      log('Auto-trade: '+(r.error || msg.substring(0,280)),'warn');
     }
   }catch(e){
     log('Trade execute failed: '+e.message,'error');
