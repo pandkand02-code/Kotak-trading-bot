@@ -5,8 +5,9 @@ Holds the canonical wallet balance + daily PnL counters and tells callers
 whether a new entry is allowed under the user's caps:
 
   - Per-trade  : TP +3%, SL -2%   (defaults; per-trade override allowed)
-  - Daily      : +10% lock-in profit, -8% lock-in loss  (kill-switch)
-  - Overall    : -10% wallet drawdown                    (hard kill-switch)
+  - Daily      : +30% lock-in profit, -20% lock-in loss (kill-switch)
+                 The loss side can be switched off by the user.
+  - Overall    : -20% of the day-start wallet, same switch as the daily loss
 
 All percentages are relative to the day-start wallet snapshot, so the caps
 are deterministic even as the wallet drifts during the session. The
@@ -15,7 +16,7 @@ ensure_day_rolled()).
 """
 
 from __future__ import annotations
-import logging, time
+import json, logging, math, os, time
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -51,12 +52,37 @@ class RiskState:
     pause_reason:    str = ""
     halted:          bool = False  # True when a cap fires
     halted_reason:   str = ""
+    halted_by:       str = ""      # "loss" or "profit"
+    loss_limit_on:   bool = True   # the user can switch the daily loss cap off
     config: RiskConfig = field(default_factory=RiskConfig)
 
 
 class RiskEngine:
-    def __init__(self, config: RiskConfig | None = None):
+    def __init__(self, config: RiskConfig | None = None, settings_path: str = ""):
         self.s = RiskState(config=config or RiskConfig())
+        self._settings_path = settings_path
+        if settings_path and os.path.exists(settings_path):
+            try:
+                with open(settings_path) as f:
+                    # Anything but a clear "off" leaves the limit on.
+                    self.s.loss_limit_on = json.load(f).get("loss_limit_on") is not False
+            except (OSError, ValueError, AttributeError) as e:
+                logger.warning(f"[risk] settings unreadable, daily loss limit stays on: {e}")
+
+    def set_loss_limit(self, on: bool) -> None:
+        """Switch the daily loss cap on or off. It stays that way, restarts and
+        new days included, until switched back. Per-trade stop losses, the
+        profit lock-in, the trade cap and the losing-streak pause are separate."""
+        self.s.loss_limit_on = bool(on)
+        logger.warning(f"[risk] daily loss limit switched {'ON' if on else 'OFF'}")
+        if not on and self.s.halted_by == "loss":
+            self.s.halted, self.s.halted_reason, self.s.halted_by = False, "", ""
+        self._evaluate_caps()
+        if self._settings_path:
+            tmp = self._settings_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"loss_limit_on": self.s.loss_limit_on}, f)
+            os.replace(tmp, self._settings_path)
 
     # ── lifecycle ────────────────────────────────────────────────────────
     def set_wallet(self, available_margin: float) -> None:
@@ -86,18 +112,18 @@ class RiskEngine:
             self.s.losses_today = 0
             self.s.halted = False
             self.s.halted_reason = ""
+            self.s.halted_by = ""
 
     # ── booking ──────────────────────────────────────────────────────────
     def book_trade(self, pnl: float) -> None:
-        """Record a closed trade. Updates realised PnL, wallet (best-effort —
-        the truth still lives in Kotak's avlMrgn which the frontend re-fetches),
-        and re-evaluates kill-switches."""
+        """Record a closed trade for the trade count, win/loss streak and wallet
+        (best-effort; /wallet/limits replaces it with Kotak's figure). The day's
+        P&L is not touched here: it comes only from sync_realised_pnl()."""
         try:
             pnl = float(pnl)
         except (TypeError, ValueError):
             return
         self.ensure_day_rolled()
-        self.s.realised_pnl += pnl
         self.s.wallet += pnl
         self.s.trades_today += 1
         if pnl > 0:
@@ -116,6 +142,20 @@ class RiskEngine:
                 logger.warning(f"[risk] consec-loss pause: {self.s.pause_reason}")
         self._evaluate_caps()
 
+    def sync_realised_pnl(self, realised: float) -> None:
+        """Set the day's booked P&L from Kotak's position book. Open positions
+        count only for the quantity already closed, so buying an option doesn't
+        look like a loss."""
+        try:
+            realised = float(realised)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(realised):
+            return
+        self.ensure_day_rolled()
+        self.s.realised_pnl = realised
+        self._evaluate_caps()
+
     def _evaluate_caps(self) -> None:
         """Set halted=True with a reason if any cap is breached."""
         cfg = self.s.config
@@ -123,17 +163,19 @@ class RiskEngine:
             return
         pct = (self.s.realised_pnl / self.s.day_start) * 100.0
         if pct >= cfg.daily_profit_pct:
-            self.s.halted = True
+            self.s.halted, self.s.halted_by = True, "profit"
             self.s.halted_reason = f"daily profit cap hit (+{pct:.2f}% ≥ +{cfg.daily_profit_pct}%) — locking in"
             return
+        if not self.s.loss_limit_on:
+            return   # also covers overall_loss_pct, which measures the same day's loss
         if pct <= -cfg.daily_loss_pct:
-            self.s.halted = True
+            self.s.halted, self.s.halted_by = True, "loss"
             self.s.halted_reason = f"daily loss cap hit ({pct:.2f}% ≤ -{cfg.daily_loss_pct}%)"
             return
         # Overall drawdown is also evaluated against day_start as a baseline
         # (a full wallet history is overkill for a same-day options bot).
         if pct <= -cfg.overall_loss_pct:
-            self.s.halted = True
+            self.s.halted, self.s.halted_by = True, "loss"
             self.s.halted_reason = f"overall loss cap hit ({pct:.2f}% ≤ -{cfg.overall_loss_pct}%)"
             return
 
@@ -213,6 +255,7 @@ class RiskEngine:
             "trades_today":      s.trades_today,
             "wins_today":        s.wins_today,
             "losses_today":      s.losses_today,
+            "loss_limit_on":     s.loss_limit_on,
             "halted":            s.halted,
             "halted_reason":     s.halted_reason,
             "caps": {
@@ -239,4 +282,5 @@ class RiskEngine:
         self.s.losses_today = 0
         self.s.halted = False
         self.s.halted_reason = ""
+        self.s.halted_by = ""
         logger.info("[risk] manual day reset")

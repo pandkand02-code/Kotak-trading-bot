@@ -18,6 +18,7 @@ Cache key is the date — we re-download once per trading day.
 """
 
 from __future__ import annotations
+import asyncio
 import csv
 import io
 import logging
@@ -36,6 +37,10 @@ class ScripMaster:
         self._cache: dict[tuple[str, str], list[dict]] = {}
         # filesPaths cache per day
         self._paths_cache: tuple[str, dict] | None = None
+        # (segment, date, symbol) -> parsed option rows. Scanning the whole
+        # segment on every lookup would delay orders and stop checks.
+        self._options: dict[tuple[str, str, str], list[dict]] = {}
+        self._load_lock = asyncio.Lock()
 
     async def _file_paths(self, c: httpx.AsyncClient, sess: dict) -> dict:
         today = date.today().isoformat()
@@ -71,7 +76,12 @@ class ScripMaster:
         key = (segment, date.today().isoformat())
         if key in self._cache:
             return self._cache[key]
+        async with self._load_lock:
+            if key not in self._cache:
+                self._cache[key] = await self._download(sess, segment)
+            return self._cache[key]
 
+    async def _download(self, sess: dict, segment: str) -> list[dict]:
         async with httpx.AsyncClient(timeout=120) as c:
             paths = await self._file_paths(c, sess)
             file_url = paths.get(segment)
@@ -83,17 +93,19 @@ class ScripMaster:
                 raise RuntimeError(f"scrip download HTTP {r.status_code}: {r.text[:200]}")
             text = r.text
 
+        # Parsed in a thread so live stop checks keep running meanwhile.
+        rows = await asyncio.to_thread(self._parse, text)
+        logger.info(f"scrip master: parsed {len(rows)} rows for {segment}")
+        return rows
+
+    @staticmethod
+    def _parse(text: str) -> list[dict]:
         # Some Kotak files use trailing semicolons in headers, e.g. "pSymbol;,...".
         # Normalize and parse with csv module.
         text = text.replace(";,", ",").replace(";\n", "\n").replace(";\r", "\r")
-        reader = csv.DictReader(io.StringIO(text))
-        rows = []
-        for row in reader:
-            # Strip leading/trailing whitespace from keys and values
-            rows.append({(k or "").strip(): (v or "").strip() for k, v in row.items()})
-        logger.info(f"scrip master: parsed {len(rows)} rows for {segment}")
-        self._cache[key] = rows
-        return rows
+        # Strip leading/trailing whitespace from keys and values
+        return [{(k or "").strip(): (v or "").strip() for k, v in row.items()}
+                for row in csv.DictReader(io.StringIO(text))]
 
     async def options_for(
         self,
@@ -102,6 +114,9 @@ class ScripMaster:
         segment: str = "nse_fo",
     ) -> list[dict]:
         """Return all rows for symbol (e.g. NIFTY) sorted by expiry, strike, option_type."""
+        key = (segment, date.today().isoformat(), symbol.upper())
+        if key in self._options:
+            return self._options[key]
         rows = await self.load(sess, segment)
         out = []
         for row in rows:
@@ -125,6 +140,9 @@ class ScripMaster:
                 "expiry":       row.get("lExpiryDate", ""),
                 "lot_size":     int(float(row.get("iLotSize") or row.get("lotSize") or 0) or 0),
             })
+        if out:
+            self._options = {k: v for k, v in self._options.items() if k[1] == key[1]}
+            self._options[key] = out
         return out
 
     async def nearest_future(
