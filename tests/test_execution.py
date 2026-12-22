@@ -116,7 +116,9 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.clock = Clock()
         self.broker = FakeBroker(self.clock)
         self.risk = RiskEngine()
+        self.risk.set_loss_limit(True)
         self.risk.set_wallet(100000)
+        self.risk.sync_realised_pnl(0)
         self.sessions = {"s1": {"ucc": "A"}}
         self.tm = self.manager()
 
@@ -218,6 +220,32 @@ class Exits(Base):
         self.broker.ltp[TOK] = 109.0
         await self.run_for(3)
         self.assertEqual(self.only()["exit_reason"], "TRAILING STOP")
+
+    async def test_target_exit_asks_for_the_target_price(self):
+        t = await self.opened()
+        self.broker.ltp[TOK] = 110.4
+        await self.run_for(3)
+        self.assertEqual((self.broker.placed[-1]["price"], t["state"], t["exit_reason"]), (110.0, CLOSED, "TARGET"))
+        self.assertEqual(len(self.broker.placed), 2)
+
+    async def test_missed_target_takes_the_next_best_price(self):
+        t = await self.opened()
+        real = self.broker.place
+
+        async def drop_first(sess, o):
+            if o["side"] == "S":
+                self.broker.ltp[TOK] = 109.0     # the price falls back as the order arrives
+            return await real(sess, o)
+        self.broker.place = drop_first
+        self.broker.ltp[TOK] = 110.2
+        await self.run_for(8)
+        sells = [o["price"] for o in self.broker.placed if o["side"] == "S"]
+        self.assertEqual(sells, [110.0, exit_price(109.0, 0)])
+        self.assertEqual((t["state"], t["pnl"], self.broker.net()), (CLOSED, 1170, 0))
+
+    def test_target_is_a_valid_price_above_entry(self):
+        self.assertEqual(execution.target_price(101.0, 3), 104.05)
+        self.assertEqual(execution.target_price(0.35, 3), 0.40)
 
     async def test_unfilled_exit_is_repriced_until_flat(self):
         t = await self.opened()
@@ -413,14 +441,49 @@ class DailyLossLimit(Base):
         self.assertEqual((t["state"], t["exit_reason"]), (CLOSED, "STOP LOSS"))
         self.assertFalse(RiskEngine(settings_path=self.risk._settings_path).s.loss_limit_on)
         self.risk.set_loss_limit(True)
+        self.assertTrue(RiskEngine(settings_path=self.risk._settings_path).s.loss_limit_on)
         self.assertIn("daily loss cap", (await self.buy())["error"])
 
-    def test_limit_is_on_by_default_and_when_settings_are_damaged(self):
+    async def test_off_by_default_and_trades_past_a_big_loss(self):
+        self.risk = self.tm.risk = RiskEngine()
+        self.risk.set_wallet(100000)
+        self.broker.manual("B", 650, 100.0)
+        self.broker.manual("S", 650, 60.0)
+        self.assertTrue((await self.buy())["success"])
+        self.assertFalse(self.risk.s.halted)
+        self.assertEqual(self.risk.s.realised_pnl, -26000)     # still reported
+
+    def test_saved_choice(self):
         path = os.path.join(self.dir.name, "risk.json")
-        self.assertTrue(RiskEngine(settings_path=path).s.loss_limit_on)
-        with open(path, "w") as f:
-            f.write("{oops")
-        self.assertTrue(RiskEngine(settings_path=path).s.loss_limit_on)
+        for text, on in (('{"loss_limit_on": true}', False),       # saved by the old default
+                         ('{"loss_limit_enabled": true}', True), ("{oops", True)):
+            with open(path, "w") as f:
+                f.write(text)
+            self.assertEqual(RiskEngine(settings_path=path).s.loss_limit_on, on, text)
+
+    def test_loss_is_measured_against_the_start_of_day_wallet(self):
+        for order in ("wallet first", "pnl first"):
+            r = RiskEngine()
+            r.set_loss_limit(True)
+            steps = [lambda: r.set_wallet(3612), lambda: r.sync_realised_pnl(-900)]
+            for step in steps if order == "wallet first" else reversed(steps):
+                step()
+            self.assertEqual(r.s.day_start, 4512, order)
+            self.assertFalse(r.s.halted)        # 19.9%, not 24.9%
+            r.sync_realised_pnl(-1414)
+            self.assertTrue(r.s.halted)
+            self.assertEqual(r.s.day_start, 4512)
+        r = RiskEngine()
+        r.sync_realised_pnl(-100, open_cost=2000)
+        r.set_wallet(3000)
+        self.assertEqual(r.s.day_start, 5100)
+
+    def test_new_day_starts_afresh_and_keeps_the_choice(self):
+        self.risk.sync_realised_pnl(-50000)
+        self.assertTrue(self.risk.s.halted)
+        self.risk.s.day_start_date = "2020-01-01"
+        self.risk.ensure_day_rolled()
+        self.assertEqual((self.risk.s.halted, self.risk.s.day_start, self.risk.s.loss_limit_on), (False, 0, True))
 
     def test_switch_does_not_undo_the_profit_lock(self):
         self.risk.sync_realised_pnl(31000)
