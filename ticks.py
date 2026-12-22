@@ -99,6 +99,22 @@ class TickRecorder:
             vals = [float(p) for _, p in list(dq)[-limit:]]
             return vals
 
+    def candles(self, symbol: str, since_ts: float, seconds: int = 300) -> dict:
+        """OHLC candles from recorded ticks: {bucket start (epoch): candle}.
+        n is the number of ticks, so callers can ignore thin candles."""
+        out: dict = {}
+        with self._lock:
+            for ts, p in self._ticks.get(symbol) or ():
+                if ts < since_ts:
+                    continue
+                key = int(ts // seconds * seconds)
+                b = out.get(key)
+                if b is None:
+                    out[key] = {"o": p, "h": p, "l": p, "c": p, "n": 1}
+                else:
+                    b["h"], b["l"], b["c"], b["n"] = max(b["h"], p), min(b["l"], p), p, b["n"] + 1
+        return out
+
     def status(self) -> dict:
         with self._lock:
             return {

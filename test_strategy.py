@@ -1,0 +1,125 @@
+"""python3 -m unittest test_strategy"""
+import asyncio
+import unittest
+from datetime import datetime, timedelta
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+import main
+import strategy
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def session(path, start=strategy.SESSION_START, wick=4.0):
+    out = []
+    for i, (a, b) in enumerate(zip(path, path[1:])):
+        out.append({"m": start + 5 * i, "o": a, "h": max(a, b) + wick, "l": min(a, b) - wick, "c": b})
+    return out
+
+
+def flat_history(n=14):
+    return [session([24000 + 60 * ((i // 6) % 2) + 10 * (i % 3) for i in range(76)]) for _ in range(n)]
+
+
+def trending(sign=1, bars=30):
+    path, p = [24030], 24030
+    for i in range(bars):
+        p += sign * (14 if i % 4 else -10)
+        path.append(p)
+    return session(path)
+
+
+class Strategy(unittest.TestCase):
+    def setUp(self):
+        self.ctx = strategy.build_context(flat_history())
+
+    def signals(self, bars, **kw):
+        p = strategy.Params(**kw)
+        return [strategy.analyze(bars[:i], self.ctx, p) for i in range(2, len(bars) + 1)]
+
+    def test_trend_days_trade_only_with_the_trend(self):
+        for sign, action, day in ((1, "BUY_CE", "TREND_UP"), (-1, "BUY_PE", "TREND_DOWN")):
+            fired = [s for s in self.signals(trending(sign)) if s["action"] != "WAIT"]
+            self.assertTrue(fired)
+            self.assertEqual({(s["action"], s["day_type"]) for s in fired}, {(action, day)})
+            self.assertTrue(all(s["target_points"] > s["stop_points"] > 0 for s in fired))
+
+    def test_quiet_and_choppy_days_do_not_trade(self):
+        quiet = session([24030 + (i % 2) for i in range(60)], wick=1)
+        chop = session([24000 + 45 * (i % 2) for i in range(60)])
+        for bars in (quiet, chop):
+            self.assertTrue(all(s["action"] == "WAIT" for s in self.signals(bars, setups=strategy.ALL_SETUPS)))
+
+    def test_no_entries_outside_hours(self):
+        p = strategy.Params()
+        for s in self.signals(trending(bars=74)):
+            if s["action"] != "WAIT":
+                self.assertTrue(p.first_entry_min <= s["features"]["minute"] <= p.last_entry_min)
+
+    def test_premium_exits_follow_the_index(self):
+        near = strategy.premium_exits(24000, 24000, 110, "CE", 3 * 1440, 40, 120)
+        wide = strategy.premium_exits(24000, 24000, 110, "CE", 3 * 1440, 80, 240)
+        self.assertLess(near["sl_pct"], wide["sl_pct"])
+        self.assertGreater(near["tp_pct"], near["sl_pct"])
+
+
+class Live(unittest.TestCase):
+    """The live wrapper, with market data and the clock replaced."""
+
+    def decide(self, bars, now, history=None):
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+        async def yahoo(_inst, days):
+            rows = []
+            if days == 1:
+                src = [(midnight, bars)]
+            else:
+                src = [(midnight - timedelta(days=k + 1), s) for k, s in enumerate(history or flat_history())]
+            for day, s in reversed(src):
+                rows += [{"t": (day + timedelta(minutes=b["m"])).timestamp(),
+                          "open": b["o"], "high": b["h"], "low": b["l"], "close": b["c"]} for b in s]
+            return rows
+
+        main._history_cache.clear()
+        main._candle_cache.clear()
+        with mock.patch.object(main, "_yahoo_5m", yahoo), mock.patch.object(main, "_ist_now", lambda: now):
+            return asyncio.run(main._chart_decision("NIFTY"))
+
+    def firing(self):
+        ctx, bars = strategy.build_context(flat_history()), trending()
+        for i in range(2, len(bars)):
+            if strategy.analyze(bars[:i], ctx)["action"] != "WAIT":
+                return bars[:i + 1], bars[i]["m"]      # the extra bar is still forming
+        self.fail("no signal")
+
+    def at(self, minute, second):
+        return datetime(2026, 12, 21, minute // 60, minute % 60, second, tzinfo=IST)
+
+    def test_live_matches_strategy_and_ignores_the_forming_candle(self):
+        bars, close = self.firing()
+        self.assertEqual(self.decide(bars, self.at(close, 20))["action"], "BUY_CE")
+
+    def test_late_signal_waits(self):
+        bars, close = self.firing()
+        d = self.decide(bars, self.at(close + 3, 0))
+        self.assertEqual(d["action"], "WAIT")
+        self.assertIn("ago", d["reason"])
+
+    def test_missing_data_waits(self):
+        bars, close = self.firing()
+        self.assertEqual(self.decide([], self.at(close, 20))["action"], "WAIT")
+        self.assertEqual(self.decide(bars[:2] + bars[-3:], self.at(close, 20))["action"], "WAIT")
+        self.assertEqual(self.decide(bars, self.at(close, 20), history=flat_history(2))["action"], "WAIT")
+
+    def test_expiry_formats(self):
+        now = self.at(600, 0)
+        with mock.patch.object(main, "_ist_now", lambda: now):
+            want = 1440 + 330
+            unix = int(datetime(2026, 12, 22, 14, 30, tzinfo=IST).timestamp())
+            for e in ("22-Dec-2026", "22DEC2026", str(unix), str(unix - 315511200)):
+                self.assertEqual(main._minutes_to_expiry(e), want, e)
+
+
+if __name__ == "__main__":
+    unittest.main()

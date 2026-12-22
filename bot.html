@@ -2252,6 +2252,8 @@ function stats(){
 }
 
 function quickLean(forceRender){
+  // Don't paint the rough local lean over a recent decision from the chart strategy.
+  if(!forceRender && G.sig && G.sig._fromBackend && Date.now() - G.sig._ts < 90000) return;
   const md = G.marketData[G.inst] || {};
   const spot = G.spot[G.inst] || 0;
   const chg  = +(md.change || 0);
@@ -2312,14 +2314,14 @@ function paintAdvancedSignal(r){
   const cf=document.getElementById('cFill');
   if(cf){ cf.style.width = Math.min(100, conf)+'%'; cf.style.background = dir==='CE'?'var(--green)':dir==='PE'?'var(--red)':'var(--dim)'; }
   const sr=document.getElementById('sigReason');
-  if(sr){ sr.textContent = `${r.action} · confidence ${conf}% · sentiment ${r.news?.sentiment_score ?? 0} · composite ${r.composite_score}`; }
+  if(sr){ sr.textContent = `${(r.chart?.day_type || 'UNKNOWN').replace('_',' ')} · ${r.chart?.reason || r.action}`; }
   const sb=document.getElementById('sigBadge');
-  if(sb){ sb.textContent = `${r.action} · ${conf}%`; sb.className='badge '+(dir==='CE'?'bg':dir==='PE'?'br':'bd'); }
+  if(sb){ sb.textContent = `${r.action.replace('_',' ')} · ${(r.chart?.day_type || '').replace('_',' ')}`; sb.className='badge '+(dir==='CE'?'bg':dir==='PE'?'br':'bd'); }
   G.sig = {direction: dir, confidence: conf, action: r.action, score: r.composite_score, _fromBackend: true, _ts: Date.now(), raw: r};
   G.news = {sentiment_score:r.news?.sentiment_score||0, confidence:r.news?.confidence||0, headlines:r.news?.headlines||[]};
   const srZone = r.technical?.support_resistance;
   const srTxt = srZone ? ` | R:${srZone.resistance_above ?? '-'} S:${srZone.support_below ?? '-'}` : '';
-  log(`ADVANCED SIGNAL → ${r.action} | Conf ${conf}% | Sentiment ${r.news?.sentiment_score ?? 0} (${r.news?.bias || 'NA'}) | Tech ${r.technical?.technical_score ?? 0}${srTxt}`,'trade');
+  log(`CHART → ${r.action} | ${r.chart?.day_type || '?'} | ${r.chart?.reason || ''} | indicator score: conf ${conf}% | Sentiment ${r.news?.sentiment_score ?? 0} (${r.news?.bias || 'NA'}) | Tech ${r.technical?.technical_score ?? 0}${srTxt}`,'trade');
 }
 
 async function analyze(){
@@ -2521,8 +2523,8 @@ async function dispatchAutoTrade(){
         const entryPrice = Number(sel.ltp) || 0;
         const tpPctEl = document.getElementById('tpS');
         const slPctEl = document.getElementById('slS');
-        const tpPct = tpPctEl ? parseFloat(tpPctEl.value) : 30;
-        const slPct = slPctEl ? parseFloat(slPctEl.value) : 30;
+        const tpPct = r.tp_pct ? r.tp_pct : tpPctEl ? parseFloat(tpPctEl.value) : 30;
+        const slPct = r.sl_pct ? r.sl_pct : slPctEl ? parseFloat(slPctEl.value) : 30;
         const tp = +(entryPrice * (1 + tpPct / 100)).toFixed(2);
         const sl = +(entryPrice * (1 - slPct / 100)).toFixed(2);
         const trade = {
