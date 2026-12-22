@@ -379,10 +379,6 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
           </select>
         </div>
         <div class="irow" style="margin-top:10px">
-          <span class="ilbl">News Engine</span>
-          <span style="font-size:11px;color:var(--gold)">RSS memory only</span>
-        </div>
-        <div class="irow" style="margin-top:10px">
           <span class="ilbl">Lots (<span id="lsLbl">65</span>/lot)</span>
           <div class="lots-c">
             <button class="lots-btn" onclick="chgLots(-1)">−</button>
@@ -745,8 +741,7 @@ const G = {
   maxConcurrent:  3,
   minConfidence:  70,
   cooldownMs:     3*60*1000,
-  rlHeadroom:     0.90,
-  news:           null
+  rlHeadroom:     0.90
 };
 const mon = {};
 
@@ -2234,7 +2229,6 @@ function quickLean(forceRender){
   const high = +(md.high || 0);
   const low  = +(md.low  || 0);
   const vix  = +(G.liveVix || md.vix || 0);
-  const news = +(G.news?.sentiment_score ?? 0);
   const ticks = md.ticks_count || 0;
 
   const clamp = (x,a,b) => Math.max(a, Math.min(b, x));
@@ -2244,10 +2238,9 @@ function quickLean(forceRender){
   const range = Math.max(0.0001, spot * 0.0008);
   const c3 = 0.10 * clamp((spot - mid) / range, -1, 1);
   const c4 = 0.10 * (open ? Math.sign(spot - open) : 0);
-  const c5 = 0.10 * clamp(news, -1, 1);
-  let score = c1 + c2 + c3 + c4 + c5;
+  const score = c1 + c2 + c3 + c4;
 
-  let dir = score > 0 ? 'CE' : score < 0 ? 'PE' : (news >= 0 ? 'CE' : 'PE');
+  let dir = score > 0 ? 'CE' : score < 0 ? 'PE' : 'CE';
   let conf = 50 + Math.round(Math.abs(score) * 45);
   if(vix > 22)      conf = 50 + Math.round((conf - 50) * 0.50);
   else if(vix > 18) conf = 50 + Math.round((conf - 50) * 0.70);
@@ -2320,10 +2313,9 @@ function paintAdvancedSignal(r){
   const sb=document.getElementById('sigBadge');
   if(sb){ sb.textContent = `${r.action.replace('_',' ')} · ${(r.chart?.day_type || '').replace('_',' ')}`; sb.className='badge '+(dir==='CE'?'bg':dir==='PE'?'br':'bd'); }
   G.sig = {direction: dir, confidence: conf, action: r.action, score: r.composite_score, _fromBackend: true, _ts: Date.now(), raw: r};
-  G.news = {sentiment_score:r.news?.sentiment_score||0, confidence:r.news?.confidence||0, headlines:r.news?.headlines||[]};
   const srZone = r.technical?.support_resistance;
   const srTxt = srZone ? ` | R:${srZone.resistance_above ?? '-'} S:${srZone.support_below ?? '-'}` : '';
-  log(`CHART → ${r.action} | ${r.chart?.day_type || '?'} | ${r.chart?.reason || ''} | indicator score: conf ${conf}% | Sentiment ${r.news?.sentiment_score ?? 0} (${r.news?.bias || 'NA'}) | Tech ${r.technical?.technical_score ?? 0}${srTxt}`,'trade');
+  log(`CHART → ${r.action} | ${r.chart?.day_type || '?'} | ${r.chart?.reason || ''} | indicator score: conf ${conf}% | Tech ${r.technical?.technical_score ?? 0}${srTxt}`,'trade');
 }
 
 async function analyze(){
@@ -2564,30 +2556,10 @@ async function dispatchAutoTrade(){
   }
 }
 
-async function fetchNews(){
-  // Previously this called /news/memory via POST, but that endpoint is GET-only —
-  // every single call 405'd, silently falling through to a fallback that read a
-  // 'count' field which doesn't exist on /news/sentiment's response either
-  // (real fields: usable_count, fresh_count, headlines[]). Net effect: the log
-  // always said "0 headlines" regardless of how much real news was actually
-  // found and being used in scoring — a pure display bug, not missing data.
-  try{
-    const r = await api('/news/sentiment', {instrument: G.inst});
-    G.news = r;
-    log(`News — sentiment ${r.sentiment_score ?? 0} (${r.bias||'NA'}) | usable ${r.usable_count ?? 0} / fresh ${r.fresh_count ?? 0} headlines`,'info');
-  }catch(e){
-    log('News fetch error: '+e.message,'warn');
-  }
-}
-
 function round(n, d){ const f = Math.pow(10, d); return Math.round(n*f)/f; }
-
-G.tgChannel = '';
-function setTgChannel(){}
 
 async function cycle(){
   if(G.sid){await fetchWallet();}
-  if(G.sid){await fetchNews().catch(()=>{});}
   await analyze();
 }
 
@@ -2656,14 +2628,6 @@ async function restoreSession(){
 buildChain(); chkServer(); mountChart(); _startTechLoop();
 log('NEXUS Bot v3 ready — Real Kotak API connected.','info');
 restoreSession();
-try {
-  const tg = localStorage.getItem('nexus_tg_channel') || '';
-  if(tg){
-    const el = document.getElementById('tgChan');
-    if(el) el.value = tg;
-    G.tgChannel = tg;
-  }
-} catch(_) {}
 </script>
 </body>
 </html>

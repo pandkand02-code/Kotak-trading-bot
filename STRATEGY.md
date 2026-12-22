@@ -14,7 +14,7 @@
 - Entries from 09:45 to 14:30, at most 3 a day, only within 90 seconds of a candle closing.
 - Stop is 2 x ATR and target 6 x ATR on the index, converted to option premium for the contract being bought. These replace the page's sliders for automatic trades.
 - Missing, late or broken candle data means no trade.
-- RSI, MACD, support and resistance are shown on the page but do not decide trades, because they did not help in testing. News is not used.
+- RSI, MACD, support and resistance are shown on the page but do not decide trades, because they did not help in testing.
 - Nothing else can open an automatic trade. Every decision shows its reason.
 - Volume confirmation is not used: the index has no traded volume of its own.
 
