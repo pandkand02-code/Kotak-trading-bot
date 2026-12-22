@@ -25,6 +25,8 @@ from typing import Any
 import websockets
 from websockets.exceptions import ConnectionClosed
 
+from net import IPV4_SOCKET
+
 logger = logging.getLogger(__name__)
 
 # Kotak NEO HSI (High Speed Index) streaming endpoint.
@@ -136,7 +138,7 @@ class KotakStreamer:
     async def _connect_and_read(self) -> None:
         url = f"{HSI_HOST}/realtime?sId={self.hs_server_id}"
         logger.info(f"[streamer] connecting {url}")
-        async with websockets.connect(url, ping_interval=20, ping_timeout=20) as ws:
+        async with websockets.connect(url, ping_interval=20, ping_timeout=20, **IPV4_SOCKET) as ws:
             self._ws = ws
             self._connected_at = time.time()
 
