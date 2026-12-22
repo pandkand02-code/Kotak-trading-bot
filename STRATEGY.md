@@ -117,3 +117,12 @@ python3 -m unittest discover -s tests
 ```
 
 `strategy_backtest.py` explains where the option files come from.
+
+## Overnight practice record
+
+Of 28 further strategies tested in December 2026, none passed the mark set beforehand. The nearest is being practised without orders:
+
+- At 15:20, a price in the top fifth of the day's range notes a CE purchase, the bottom fifth a PE purchase. At the money, nearest expiry after today, one lot.
+- At 09:20 the next trading day it notes the sale.
+
+`overnight.py` does this on the server for NIFTY and SENSEX and saves to `overnight_practice.json`. It has no access to the order functions. The PRACTICE tab shows every day, including those with no trade and those missed because a price could not be read. Compare "at real buy/sell prices" with "as tested": if the real figure is clearly worse, the test was too kind. A few months of results cannot prove the idea works, only that it was priced fairly.

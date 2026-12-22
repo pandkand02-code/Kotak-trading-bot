@@ -202,6 +202,7 @@ async def _on_startup():
     _sessions_load()
     trade_manager.announce_problem()
     trade_manager.ensure_running()   # resume stops for trades left open by a restart
+    overnight_practice.start()
 
 from streamer import KotakStreamer
 streamers: dict[str, KotakStreamer] = {}
@@ -212,6 +213,7 @@ from net import http_client
 from statefile import write_json
 from execution import TradeManager, num
 from ticks import TickRecorder
+from overnight import OvernightPractice
 import strategy
 scrip_master = ScripMaster()
 risk_engine = RiskEngine(settings_path=os.environ.get("RISK_SETTINGS_FILE", "risk_settings.json"))
@@ -232,6 +234,7 @@ def kotak_client() -> httpx.AsyncClient:
 
 @app.on_event("shutdown")
 async def _on_shutdown():
+    overnight_practice.stop()
     if _kotak_client is not None:
         await _kotak_client.aclose()
 
@@ -348,6 +351,67 @@ INSTRUMENT_TOKENS = {
     "SENSEX":      {"instrument_token": "1",     "exchange_segment": "bse_cm", "neo_symbol": "SENSEX"},
     "VIX":         {"instrument_token": "26017", "exchange_segment": "nse_cm", "neo_symbol": "INDIA VIX"},
 }
+
+class PracticeFeed:
+    """Prices for the overnight practice record. Read only: it has no way to
+    reach the order functions."""
+
+    @staticmethod
+    def _session() -> dict:
+        if not sessions:
+            raise RuntimeError("not logged in to Kotak")
+        return max(sessions.values(), key=lambda s: s.get("created_at", ""))
+
+    async def index(self) -> dict:
+        want = {k: INSTRUMENT_TOKENS[k] for k in ("NIFTY", "SENSEX")}
+        data, err = await _fetch_batch_quotes(
+            kotak_client(), self._session(), [f"{t['exchange_segment']}|{t['neo_symbol']}" for t in want.values()], "all")
+        if err or not isinstance(data, list):
+            raise RuntimeError(f"index prices: {err or 'unexpected reply'}")
+        out = {}
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = _clean_symbol(item.get("exchange_token") or "")
+            for inst, t in want.items():
+                if name == _clean_symbol(t["neo_symbol"]):
+                    day = item.get("ohlc") if isinstance(item.get("ohlc"), dict) else {}
+                    out[inst] = {"ltp": num(item.get("ltp")), "high": num(day.get("high")), "low": num(day.get("low"))}
+        for inst, q in out.items():
+            if not q["high"] or not q["low"]:
+                async with http_client(timeout=5) as c:
+                    day, _ = await _ohlc_via_yahoo(c, inst)
+                if day:
+                    q["high"], q["low"] = num(day.get("high")), num(day.get("low"))
+        return out
+
+    async def options(self, instrument: str) -> list[dict]:
+        return await scrip_master.options_for(self._session(), instrument, segment=_fo_segment(instrument))
+
+    async def quote(self, instrument: str, token: str) -> dict:
+        data, err = await _fetch_batch_quotes(
+            kotak_client(), self._session(), [f"{_fo_segment(instrument)}|{token}"], "all")
+        item = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else None
+        if err or not item:
+            raise RuntimeError(f"option price: {err or 'unexpected reply'}")
+
+        def best(side: str) -> float | None:
+            levels = (item.get("depth") or {}).get(side) if isinstance(item.get("depth"), dict) else None
+            top = levels[0] if isinstance(levels, list) and levels else None
+            return (num(top.get("price")) or None) if isinstance(top, dict) else None
+
+        bid, ask = best("buy"), best("sell")
+        if bid is None or ask is None or bid > ask:
+            logger.warning(f"overnight practice: no usable buying and selling price, fields: {sorted(item)}")
+            bid = ask = None
+        return {"ltp": num(item.get("ltp")), "bid": bid, "ask": ask}
+
+overnight_practice = OvernightPractice(
+    PracticeFeed(), os.environ.get("OVERNIGHT_FILE", "overnight_practice.json"))
+
+@app.get("/practice/overnight")
+async def practice_overnight():
+    return overnight_practice.report()
 
 class LoginRequest(BaseModel):
     access_token: str; mobile: str; ucc: str; totp: str

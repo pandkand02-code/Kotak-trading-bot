@@ -249,6 +249,7 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
   <button class="tab"     onclick="gt('hourly')">HOURLY</button>
   <button class="tab"     onclick="gt('analyzer')">ANALYZER</button>
   <button class="tab"     onclick="gt('trend15')">15-MIN TREND</button>
+  <button class="tab"     onclick="gt('practice')">PRACTICE</button>
 </div>
 
 <div class="content">
@@ -651,6 +652,29 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
     </div>
   </div>
 
+  <!-- OVERNIGHT PRACTICE -->
+  <div id="t-practice" style="display:none">
+    <div class="card" style="border:2px solid var(--accent)">
+      <div class="ch"><span class="ct">Overnight practice (no orders, no money)</span>
+        <button class="btn btn-b btn-sm" onclick="fetchPractice()">REFRESH</button></div>
+      <div style="padding:10px;font-size:12px;color:var(--dim);line-height:1.6">
+        At 15:20, if the index is near the day's high it notes a CE, near the low a PE, and otherwise nothing. It notes the sale at 09:20 the next trading day. Be logged in at both times, or the day is missed.
+      </div>
+      <div id="pracSum" style="padding:0 10px 12px;font-size:13px;line-height:1.7"></div>
+    </div>
+    <div class="card">
+      <div style="overflow-x:auto">
+        <table style="width:100%;border-collapse:collapse;font-size:12px;white-space:nowrap">
+          <thead><tr style="color:var(--dim);text-align:left;border-bottom:1px solid var(--line)">
+            <th style="padding:6px 8px">Date</th><th style="padding:6px 8px">Index</th><th style="padding:6px 8px">Option</th>
+            <th style="padding:6px 8px">Buy</th><th style="padding:6px 8px">Sell</th>
+            <th style="padding:6px 8px">P&amp;L as tested</th><th style="padding:6px 8px">P&amp;L at real buy/sell prices</th></tr></thead>
+          <tbody id="pracBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <!-- 15-MIN TREND -->
   <div id="t-trend15" style="display:none">
     <div class="card" style="border:2px solid var(--accent)">
@@ -744,10 +768,32 @@ const G = {
 const mon = {};
 
 function gt(n){
-  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('on',['signal','chain','wallet','orders','log','hourly','analyzer','trend15'][i]===n));
-  ['signal','chain','wallet','orders','log','hourly','analyzer','trend15'].forEach(t=>document.getElementById('t-'+t).style.display=t===n?'block':'none');
+  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('on',['signal','chain','wallet','orders','log','hourly','analyzer','trend15','practice'][i]===n));
+  ['signal','chain','wallet','orders','log','hourly','analyzer','trend15','practice'].forEach(t=>document.getElementById('t-'+t).style.display=t===n?'block':'none');
   if(n==='hourly') fetchHourlyReport();
   if(n==='trend15') fetchFifteenMinReport();
+  if(n==='practice') fetchPractice();
+}
+
+async function fetchPractice(){
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => '&#'+c.charCodeAt(0)+';');
+  const rs = v => v==null ? '—' : `<span style="color:var(--${v>=0?'green':'red'})">${v>=0?'+':'-'}₹${Math.abs(v).toLocaleString('en-IN',{maximumFractionDigits:0})}</span>`;
+  try{
+    const r = await api('/practice/overnight',{},'GET');
+    document.getElementById('pracSum').innerHTML = Object.entries(r.summary).map(([k,s]) =>
+      `<b>${k}</b>: ${s.trades} finished, ${s.won} won, ${rs(s.pnl_test)} as tested. `+
+      (s.real_trades ? `At real prices ${rs(s.pnl_real)}, against ${rs(s.pnl_test_same)} as tested, on the ${s.real_trades} trades that have both.` : 'No real buying and selling prices yet.')+
+      (s.missed ? ` <span style="color:var(--gold)">${s.missed} missed.</span>` : '')).join('<br>');
+    const price = p => p ? `${p.ltp}<span style="color:var(--dim)"> (${p.bid ?? '—'} / ${p.ask ?? '—'})</span>` : '—';
+    const why = {no_trade:'No trade: not near the high or low', open:'Waiting for 09:20'};
+    document.getElementById('pracBody').innerHTML = r.rows.map(t => {
+      const td = x => `<td style="padding:6px 8px">${x}</td>`;
+      const head = `<tr style="border-bottom:1px solid var(--line)">${td(esc(t.date))}${td(t.instrument)}`;
+      if(!t.buy) return `${head}<td colspan="5" style="padding:6px 8px;color:var(--dim)">${why[t.status] || 'Missed: '+esc(t.reason)}</td></tr>`;
+      if(t.status!=='closed') return `${head}${td(t.strike+' '+t.side)}${td(price(t.buy))}<td colspan="3" style="padding:6px 8px;color:var(--dim)">${why[t.status] || 'Missed: '+esc(t.reason)}</td></tr>`;
+      return `${head}${td(t.strike+' '+t.side)}${td(price(t.buy))}${td(price(t.sell))}${td(rs(t.pnl_test))}${td(rs(t.pnl_real))}</tr>`;
+    }).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--dim);padding:20px">Nothing recorded yet. The first entry comes at 15:20 on a trading day.</td></tr>';
+  }catch(e){ log('Practice record could not be loaded: '+e.message,'error'); }
 }
 
 G.hourlyRows = [];
