@@ -369,10 +369,22 @@ def checks(f: dict, ctx: Context, found: list) -> list:
 
 
 def _waiting_for(day: str, why: str, f: dict, ctx: Context) -> str:
-    if day == TREND_UP:
-        return f"Up-trend, {why}. Waiting for a dip to the 20 EMA ({f['ema20']:.0f}) or a fresh break higher"
-    if day == TREND_DOWN:
-        return f"Down-trend, {why}. Waiting for a bounce to the 20 EMA ({f['ema20']:.0f}) or a fresh break lower"
+    if day in (TREND_UP, TREND_DOWN):
+        up = day == TREND_UP
+        name, buy = ("Up-trend", "CE") if up else ("Down-trend", "PE")
+        order = ema_order(f)
+        if order != (1 if up else -1):
+            return f"{name}, but the 9, 20 and 50 EMAs do not agree yet, so not buying {buy}"
+        ways = [f"dip to about {f['ema20']:.0f} (20 EMA) that turns back up" if up else
+                f"bounce to about {f['ema20']:.0f} (20 EMA) that turns back down"]
+        # Only levels the price has not already passed can still be broken.
+        level = ctx.prev_high if up else ctx.prev_low
+        if f["price"] < level if up else f["price"] > level:
+            ways.append(f"close past yesterday's {'high' if up else 'low'} ({level:.0f})")
+        edge = f["or_high"] if up else f["or_low"]
+        if f["minute"] < 11 * 60 + 30 and (f["price"] < edge if up else f["price"] > edge):
+            ways.append(f"close past the opening range ({edge:.0f})")
+        return f"{name}, but not chasing the move. Buys {buy} on a " + ", or a ".join(ways)
     if day == OPENING:
         return why
     return f"{day.capitalize()} day, {why}. Not trading: no method tested on such days held up"

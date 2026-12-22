@@ -86,8 +86,6 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
 .sig-ce{color:var(--green)}
 .sig-pe{color:var(--red)}
 .sig-idle{color:var(--dim)}
-.cbar{height:6px;background:var(--border);border-radius:6px;overflow:hidden;margin:10px 0}
-.cfill{height:100%;border-radius:6px;transition:width 1s ease}
 .inds{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:12px}
 .ind{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 10px;display:flex;justify-content:space-between;align-items:center}
 .inl{font-size:11px;color:var(--dim);font-weight:500}
@@ -344,7 +342,6 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
       <div class="ch"><span class="ct">Backend Signal Engine</span><span class="badge bd" id="sigBadge">IDLE</span></div>
       <div class="cb" style="text-align:center;padding:20px 14px">
         <div class="sig-big sig-idle" id="sigDir">IDLE</div>
-        <div class="cbar"><div class="cfill" id="cFill" style="width:0%;background:var(--dim)"></div></div>
         <div style="font-size:11px;color:var(--text);margin-bottom:10px;font-style:italic" id="sigReason">Backend technical signal. Tap Analyze</div>
         <div id="sigChecks" style="font-size:11px;margin-bottom:10px"></div>
         <div class="inds">
@@ -1002,7 +999,6 @@ async function fetchLiveMarketData(){
       el.style.color=chng>=0?'var(--green)':'var(--red)';
       if(res.vix && res.vix>0) G.liveVix=res.vix;
       buildChain();
-      quickLean();
       pushTickToChart(res.ltp, Date.now());
       updateSymbolHeader(res.ltp, chng, res.prev_close || res.open || 0);
       updateSnapshot();
@@ -1837,7 +1833,7 @@ function selRow(i){
   document.getElementById('peIv').textContent='IV: —%';
   document.getElementById('oSumm').textContent=`${lots}L × ${lsz} = ${lots*lsz} qty | TP:${tp}% SL:${sl}%`;
   const ai=document.getElementById('aiRec');
-  if(G.sig?.direction&&G.sig.direction!=='WAIT'){ai.style.display='block';ai.textContent='AI recommends: '+G.sig.direction+' ('+G.sig.confidence+'% confidence)';}
+  if(G.sig?.direction&&G.sig.direction!=='WAIT'){ai.style.display='block';ai.textContent='The chart strategy signals '+G.sig.direction;}
   else ai.style.display='none';
   document.getElementById('orderBox').style.display='block';
 }
@@ -2218,58 +2214,6 @@ function stats(){
   document.getElementById('sOpen').textContent=G.open.length;
 }
 
-function quickLean(forceRender){
-  // Don't paint the rough local lean over a recent decision from the chart strategy.
-  if(!forceRender && G.sig && G.sig._fromBackend && Date.now() - G.sig._ts < 90000) return;
-  const md = G.marketData[G.inst] || {};
-  const spot = G.spot[G.inst] || 0;
-  const chg  = +(md.change || 0);
-  const mom  = +(md.momentum_5m || 0);
-  const open = +(md.open || 0);
-  const high = +(md.high || 0);
-  const low  = +(md.low  || 0);
-  const vix  = +(G.liveVix || md.vix || 0);
-  const ticks = md.ticks_count || 0;
-
-  const clamp = (x,a,b) => Math.max(a, Math.min(b, x));
-  const c1 = 0.40 * clamp(chg / 0.10, -1, 1);
-  const c2 = 0.30 * clamp(mom / 0.05, -1, 1);
-  const mid = (high && low) ? (high+low)/2 : spot;
-  const range = Math.max(0.0001, spot * 0.0008);
-  const c3 = 0.10 * clamp((spot - mid) / range, -1, 1);
-  const c4 = 0.10 * (open ? Math.sign(spot - open) : 0);
-  const score = c1 + c2 + c3 + c4;
-
-  let dir = score > 0 ? 'CE' : score < 0 ? 'PE' : 'CE';
-  let conf = 50 + Math.round(Math.abs(score) * 45);
-  if(vix > 22)      conf = 50 + Math.round((conf - 50) * 0.50);
-  else if(vix > 18) conf = 50 + Math.round((conf - 50) * 0.70);
-  if(ticks < 3)     conf = Math.min(conf, 55);
-  else if(ticks < 6) conf = Math.min(conf, 65);
-  conf = Math.max(50, Math.min(95, conf));
-
-  if(!forceRender && (!G.sig || G.sig._fromClaude) && Math.abs(score) < 0.02 && ticks < 3) return;
-
-  const de=document.getElementById('sigDir');
-  if(de){ de.textContent = dir; de.className = 'sig-big '+(dir==='CE'?'sig-ce':'sig-pe'); }
-  const cf=document.getElementById('cFill');
-  if(cf){ cf.style.width = conf+'%'; cf.style.background = dir==='CE'?'var(--green)':'var(--red)'; }
-  const sb=document.getElementById('sigBadge');
-  if(sb){ sb.textContent = dir+' · '+conf+'% · FAST'; sb.className = 'badge '+(dir==='CE'?'bg':'br'); }
-  const sr=document.getElementById('sigReason');
-  if(sr){ sr.textContent = `Local score ${score.toFixed(2)} · bias ${_biasBucket(score)}`; }
-  G.sig = {direction: dir, confidence: conf, score, bias: _biasBucket(score), _fromQuickLean: true, _ts: Date.now()};
-}
-
-function _biasBucket(score){
-  if(score >=  0.55) return 'STRONG_BULLISH';
-  if(score >=  0.20) return 'BULLISH';
-  if(score <= -0.55) return 'STRONG_BEARISH';
-  if(score <= -0.20) return 'BEARISH';
-  return 'NEUTRAL';
-}
-
-
 // The technicals the chart strategy looked at. All text comes from the server's numbers.
 function paintChecks(chart){
   const box = document.getElementById('sigChecks');
@@ -2299,23 +2243,33 @@ function paintChecks(chart){
   section('SHOWN ONLY, DID NOT HELP IN TESTING', list.filter(c => !c.used));
 }
 
+// Waiting is normal, so say why once and stay quiet until the reason itself
+// changes. Numbers move with every candle and don't count as a change.
+function logWaiting(reason){
+  const text = reason || 'no signal yet';
+  const key = text.replace(/[\d.,:]+/g, '#');
+  if(key === G.lastWait) return;
+  G.lastWait = key;
+  log('Waiting, no trade: ' + text, 'info');
+}
+
 function paintAdvancedSignal(r){
   if(!r || !r.success) return;
   const dir = r.option_side || (r.action==='BUY_CE'?'CE':r.action==='BUY_PE'?'PE':'WAIT');
-  const conf = r.confidence || 0;
   const de=document.getElementById('sigDir');
   if(de){ de.textContent = dir; de.className = 'sig-big '+(dir==='CE'?'sig-ce':dir==='PE'?'sig-pe':'sig-idle'); }
-  const cf=document.getElementById('cFill');
-  if(cf){ cf.style.width = Math.min(100, conf)+'%'; cf.style.background = dir==='CE'?'var(--green)':dir==='PE'?'var(--red)':'var(--dim)'; }
   const sr=document.getElementById('sigReason');
   paintChecks(r.chart);
   if(sr){ sr.textContent = `${(r.chart?.day_type || 'UNKNOWN').replace('_',' ')} · ${r.chart?.reason || r.action}`; }
   const sb=document.getElementById('sigBadge');
   if(sb){ sb.textContent = `${r.action.replace('_',' ')} · ${(r.chart?.day_type || '').replace('_',' ')}`; sb.className='badge '+(dir==='CE'?'bg':dir==='PE'?'br':'bd'); }
-  G.sig = {direction: dir, confidence: conf, action: r.action, score: r.composite_score, _fromBackend: true, _ts: Date.now(), raw: r};
-  const srZone = r.technical?.support_resistance;
-  const srTxt = srZone ? ` | R:${srZone.resistance_above ?? '-'} S:${srZone.support_below ?? '-'}` : '';
-  log(`CHART → ${r.action} | ${r.chart?.day_type || '?'} | ${r.chart?.reason || ''} | indicator score: conf ${conf}% | Tech ${r.technical?.technical_score ?? 0}${srTxt}`,'trade');
+  G.sig = {direction: dir, action: r.action, raw: r};
+  if(r.action === 'BLOCKED_BY_RISK') logWaiting('Trading is paused: ' + (r.risk?.reason || 'risk limit'));
+  else if(dir === 'WAIT') logWaiting(r.chart?.reason);
+  else {
+    G.lastWait = '';
+    log(`Signal: BUY ${dir}. ${r.chart?.reason || ''}`,'trade');
+  }
 }
 
 async function analyze(){
@@ -2343,6 +2297,7 @@ async function analyze(){
       instrument:G.inst,
       min_confidence:60
     });
+    if(!r.success) log('No chart analysis: '+(r.error || 'the server gave no reason'),'warn');
     paintAdvancedSignal(r);
     const ls=document.getElementById('lastScan');
     if(ls) ls.textContent='Last: '+new Date().toLocaleTimeString('en-IN',{hour12:false});
@@ -2456,6 +2411,7 @@ async function startBot(){
   document.getElementById('botBadge').className='badge bg';
   document.getElementById('fBot').textContent='● BOT ACTIVE';
   document.getElementById('fBot').style.color='var(--green)';
+  G.lastWait = '';
   log('Bot started with Kotak backend session.','success');
 
   await cycle();
@@ -2548,11 +2504,14 @@ async function dispatchAutoTrade(){
       syncLive();
     }else if(r.success){
       log('TRADE EXECUTE DRY-RUN → '+msg.substring(0,280),'trade');
+    }else if(r.stage === 'signal' && r.signal?.success){
+      // No signal, or trading is paused. The analysis has already said why.
+      paintAdvancedSignal(r.signal);
     }else{
-      log('Auto-trade: '+(r.error || msg.substring(0,280)),'warn');
+      log('🛑 TRADE NOT PLACED: '+(r.error || msg.substring(0,280)),'error');
     }
   }catch(e){
-    log('Trade execute failed: '+e.message,'error');
+    log('🛑 TRADE REQUEST FAILED: '+e.message+'. Check Kotak for an open order.','error');
   }
 }
 
