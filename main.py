@@ -213,6 +213,7 @@ from risk import RiskEngine
 from net import http_client
 from execution import TradeManager, num
 from ticks import TickRecorder
+import strategy
 scrip_master = ScripMaster()
 risk_engine = RiskEngine(settings_path=os.environ.get("RISK_SETTINGS_FILE", "risk_settings.json"))
 tick_recorder = TickRecorder()
@@ -1844,6 +1845,127 @@ def _market_regime_score(md: dict, technical: dict) -> dict:
             "confidence_penalty": 0.0, "reasons": reasons}
 
 
+# ── Chart strategy (strategy.py) ─────────────────────────────────────────
+STRATEGY_PARAMS = strategy.Params()
+AUTO_MAX_LOTS = 1             # automatic trades never buy more than this
+MAX_SIGNAL_AGE_SECONDS = 90   # act only just after a candle closes, as tested
+MIN_TICKS_PER_CANDLE = 5
+_candle_cache: dict[str, dict] = {}
+_history_cache: dict[str, dict] = {}
+
+
+async def _yahoo_5m(instrument: str, days: int) -> list[dict]:
+    async with http_client(timeout=10) as c:
+        bars, err = await _yahoo_intraday_bars(c, instrument, days, "5m")
+    if err:
+        logger.warning(f"5m candles for {instrument}: {err}")
+        return []
+    return [b for b in bars if None not in (b["open"], b["high"], b["low"], b["close"])]
+
+
+def _to_candle(b: dict, tz) -> tuple:
+    t = datetime.fromtimestamp(b["t"], tz)
+    return t.date(), {"m": t.hour * 60 + t.minute, "o": b["open"], "h": b["high"], "l": b["low"], "c": b["close"]}
+
+
+async def _chart_context(instrument: str, now) -> "strategy.Context | None":
+    """Earlier sessions, fetched once a day."""
+    cached = _history_cache.get(instrument)
+    if cached and cached["date"] == now.date():
+        return cached["ctx"]
+    sessions: dict = {}
+    for b in await _yahoo_5m(instrument, 30):
+        day, candle = _to_candle(b, now.tzinfo)
+        if day < now.date() and strategy.SESSION_START <= candle["m"] < 15 * 60 + 30:
+            sessions.setdefault(day, []).append(candle)
+    full = [sessions[d] for d in sorted(sessions) if len(sessions[d]) >= 70]
+    if len(full) < 5:
+        return None
+    ctx = strategy.build_context(full)
+    _history_cache[instrument] = {"date": now.date(), "ctx": ctx}
+    return ctx
+
+
+async def _today_candles(instrument: str, now) -> list[dict]:
+    """Completed 5-minute candles for today. A Yahoo candle counts as complete
+    once Yahoo shows a later one; until then our own recorded ticks fill in."""
+    cached = _candle_cache.get(instrument)
+    if not cached or time.time() - cached["at"] > 20:
+        cached = {"at": time.time(), "bars": await _yahoo_5m(instrument, 1)}
+        _candle_cache[instrument] = cached
+    now_min = now.hour * 60 + now.minute
+    out: dict = {}
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    for ts, b in tick_recorder.candles(instrument, midnight).items():
+        t = datetime.fromtimestamp(ts, now.tzinfo)
+        if b["n"] >= MIN_TICKS_PER_CANDLE:
+            out[t.hour * 60 + t.minute] = {k: b[k] for k in ("o", "h", "l", "c")}
+    today = [c for d, c in (_to_candle(b, now.tzinfo) for b in cached["bars"]) if d == now.date()]
+    for c in today[:-1]:
+        if c["m"] % strategy.BAR_MIN == 0:
+            out[c["m"]] = c
+    return [{**out[m], "m": m} for m in sorted(out)
+            if strategy.SESSION_START <= m and m + strategy.BAR_MIN <= min(now_min, 15 * 60 + 30)]
+
+
+async def _chart_decision(instrument: str) -> dict:
+    """The strategy's decision right now. Anything missing or late means WAIT."""
+    now = _ist_now()
+
+    def wait(reason: str, base: dict | None = None) -> dict:
+        return {**(base or {"day_type": "UNKNOWN", "setup": None, "features": {}}),
+                "action": "WAIT", "reason": reason}
+
+    try:
+        ctx = await _chart_context(instrument, now)
+        bars = await _today_candles(instrument, now)
+    except Exception as e:
+        logger.exception("chart data failed")
+        return wait(f"chart data failed: {type(e).__name__}")
+    if ctx is None:
+        return wait("no 5-minute history available, not trading blind")
+    if not bars:
+        return wait("no completed candles yet today")
+    gaps = (bars[-1]["m"] - strategy.SESSION_START) // strategy.BAR_MIN + 1 - len(bars)
+    if gaps > 2:
+        return wait(f"{gaps} candles missing today, not trading on a broken chart")
+    d = strategy.analyze(bars, ctx, STRATEGY_PARAMS)
+    if d["action"] == "WAIT":
+        return d
+    age = now.hour * 3600 + now.minute * 60 + now.second - (bars[-1]["m"] + strategy.BAR_MIN) * 60
+    if age > MAX_SIGNAL_AGE_SECONDS:
+        return wait(f"{d['reason']}, but that candle closed {age}s ago", d)
+    if risk_engine.s.trades_today >= STRATEGY_PARAMS.max_trades_per_day:
+        return wait(f"already {risk_engine.s.trades_today} trades today", d)
+    return d
+
+
+def _minutes_to_expiry(expiry) -> float:
+    """Kotak sends a date string or epoch seconds. For NSE F&O that epoch counts
+    from 1980, not 1970, so an epoch in the past is shifted by ten years."""
+    now = _ist_now()
+    s = str(expiry).strip()
+    day = None
+    if s.isdigit():
+        epoch = int(s)
+        if epoch < now.timestamp() - 2 * 86400:
+            epoch += 315511200
+        day = datetime.fromtimestamp(epoch, now.tzinfo)
+    else:
+        for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d%b%Y", "%d-%b-%Y"):
+            try:
+                day = datetime.strptime(s, fmt).replace(tzinfo=now.tzinfo)
+                break
+            except ValueError:
+                continue
+    if day is not None:
+        left = (day.replace(hour=15, minute=30, second=0) - now).total_seconds() / 60
+        if -1440 < left < 60 * 1440:
+            return max(1.0, left)
+    logger.warning(f"could not read expiry {expiry!r}, assuming 3 days for stop sizing")
+    return 3 * 1440.0
+
+
 @app.post("/signals/advanced")
 async def advanced_signal(req: AdvancedSignalRequest):
     # Market data fetch also records ticks, which improves indicators over time.
@@ -1899,15 +2021,11 @@ async def advanced_signal(req: AdvancedSignalRequest):
         ))
 
     composite = round(_clamp(composite, -1.0, 1.0), 3)
-    if confidence < req.min_confidence or abs(composite) < 0.22:
-        action = "WAIT"
-        option_side = None
-    elif composite > 0:
-        action = "BUY_CE"
-        option_side = "CE"
-    else:
-        action = "BUY_PE"
-        option_side = "PE"
+    # The indicator score above is shown for information. The decision comes from
+    # the chart strategy, the only part that has been tested on past data.
+    chart = await _chart_decision(req.instrument.upper())
+    action = chart["action"]
+    option_side = {"BUY_CE": "CE", "BUY_PE": "PE"}.get(action)
 
     risk_ok, risk_reason = risk_engine.can_trade(0)
     if not risk_ok:
@@ -1936,6 +2054,7 @@ async def advanced_signal(req: AdvancedSignalRequest):
             if have_news else
             {"technical": 0.85, "news": 0.00, "market_regime": 0.15}
         ),
+        "chart": chart,
         "technical": technical,
         "news": news,
         "market_regime": regime,
@@ -2889,6 +3008,11 @@ async def _execute_trade_plan(req: TradeExecuteRequest) -> dict:
     # decay and sharper price swings (especially as the session nears close),
     # since that's the day open interest is heaviest and gamma is highest near ATM.
     sel = chain["selected"]
+    if sel["lots"] > AUTO_MAX_LOTS:
+        sel["lots"] = AUTO_MAX_LOTS
+        sel["qty"] = AUTO_MAX_LOTS * int(sel["lot_size"])
+        sel["estimated_cost"] = round(sel["qty"] * sel["ltp"], 2)
+        sel["capital_utilization_pct"] = round(sel["estimated_cost"] / chain["budget"] * 100, 1)
     required = float(sel.get("estimated_cost") or 0)
     risk_ok, risk_reason = risk_engine.can_trade(required)
     if not risk_ok:
@@ -2896,6 +3020,14 @@ async def _execute_trade_plan(req: TradeExecuteRequest) -> dict:
     if req.order_type.upper() == "MKT" and not req.allow_market_order:
         return {"success": False, "stage": "order_guard", "error": "MKT blocked unless allow_market_order=true"}
     buy_price = _entry_limit(sel["ltp"], req.max_slippage_pct)
+    # Stop and target come from the chart (index points turned into premium), in
+    # place of the page's sliders, so live exits match what was tested.
+    chart = sig.get("chart") or {}
+    if chart.get("stop_points") and side == sig.get("option_side"):
+        exits = strategy.premium_exits(
+            float(chart["features"]["price"]), float(sel["strike"]), float(sel["ltp"]), side,
+            _minutes_to_expiry(chain.get("expiry")), chart["stop_points"], chart["target_points"])
+        req.tp_pct, req.sl_pct = exits["tp_pct"], exits["sl_pct"]
     order_payload = {
         "session_id": req.session_id,
         "trading_symbol": sel["p_trd_symbol"],
@@ -2910,7 +3042,7 @@ async def _execute_trade_plan(req: TradeExecuteRequest) -> dict:
     plan = {
         "signal": sig, "chain": chain, "selected": sel, "order_payload": order_payload,
         "guards": {"time_window": window, "risk": {"allowed": risk_ok, "reason": risk_reason}},
-        "dry_run": req.dry_run,
+        "dry_run": req.dry_run, "tp_pct": req.tp_pct, "sl_pct": req.sl_pct,
     }
     if req.dry_run:
         return {"success": True, "stage": "dry_run", "message": "trade plan ready; no order placed", **plan}
