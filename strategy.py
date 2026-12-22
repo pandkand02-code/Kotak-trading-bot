@@ -47,6 +47,7 @@ class Params:
     # Stops and targets, in multiples of the 5-minute ATR
     stop_atr: float = 2.0
     ema_stack: bool = True       # the 9, 20 and 50 EMAs must be in order with the trade
+    zone_room: bool = False      # skip trades with a zone closer than the stop; see STRATEGY.md
     target_r: float = 3.0        # target distance / stop distance
 
 
@@ -59,9 +60,47 @@ class Context:
     avg_day_range: float                      # mean high-low of recent sessions
     warmup: list = field(default_factory=list)       # earlier 5-minute candles, oldest first
     usual_range: dict = field(default_factory=dict)  # minute -> mean range so far by then
+    turns: list = field(default_factory=list)        # prices where recent sessions turned
 
 
 ALL_SETUPS = ("orb", "pullback", "level_break", "range_fade", "gap_fade", "failed_break")
+
+
+ZONE_SESSIONS = 10     # earlier sessions searched for turning points
+TURN_BARS = 6          # a turn is the extreme of the 30 minutes either side
+ZONE_WIDTH = 0.08      # widest zone, as a share of the usual day's range
+ZONE_TOUCHES = 3
+
+
+def turning_points(session: list) -> list:
+    """Prices where one session turned. A turn is only known 30 minutes later,
+    so nothing here looks ahead of the candles it is given."""
+    out, k = [], TURN_BARS
+    for i in range(k, len(session) - k):
+        near = session[i - k:i + k + 1]
+        if session[i]["h"] >= max(b["h"] for b in near):
+            out.append(session[i]["h"])
+        if session[i]["l"] <= min(b["l"] for b in near):
+            out.append(session[i]["l"])
+    return out
+
+
+def zones(bars: list, ctx: Context, touches: int = ZONE_TOUCHES) -> list:
+    """Support and resistance zones, lowest first: [(low, high, touches)]."""
+    width, out, group = ZONE_WIDTH * ctx.avg_day_range, [], []
+    for price in sorted(ctx.turns + turning_points(bars)) + [math.inf]:
+        if group and price - group[0] > width:
+            if len(group) >= touches:
+                out.append((group[0], group[-1], len(group)))
+            group = []
+        group.append(price)
+    return out
+
+
+def room_to_zone(price: float, direction: int, found: list) -> float:
+    """Points to the nearest zone ahead of a trade, infinite if there is none."""
+    ahead = [z[0] - price if direction > 0 else price - z[1] for z in found]
+    return min((x for x in ahead if x > 0), default=math.inf)
 
 
 def build_context(sessions: list) -> Context | None:
@@ -82,6 +121,7 @@ def build_context(sessions: list) -> Context | None:
         prev_close=last_close, avg_day_range=sum(day_ranges) / len(day_ranges),
         warmup=[b for s in recent[-2:] for b in s][-100:],
         usual_range={m: sum(v) / len(v) for m, v in by_minute.items()},
+        turns=[t for s in recent[-ZONE_SESSIONS:] for t in turning_points(s)],
     )
 
 
@@ -281,7 +321,7 @@ def ema_order(f: dict) -> int:
     return -1 if f["ema9"] < f["ema20"] < f["ema50"] else 0
 
 
-def checks(f: dict, ctx: Context) -> list:
+def checks(f: dict, ctx: Context, found: list) -> list:
     """Every technical looked at, for display. view is up, down or flat. used says
     whether it can change the decision; the others did not help in testing."""
     if f.get("atr") is None:
@@ -292,6 +332,13 @@ def checks(f: dict, ctx: Context) -> list:
               "R1": 2 * pivot - ctx.prev_low, "S1": 2 * pivot - ctx.prev_high}
     above = min(((v, k) for k, v in levels.items() if v > price), default=None)
     below = max(((v, k) for k, v in levels.items() if v <= price), default=None)
+
+    def zone(z):
+        return f"{z[0]:.0f} to {z[1]:.0f} ({z[2]} turns)" if z else "none nearby"
+
+    inside = next((z for z in found if z[0] <= price <= z[1]), None)
+    zone_above = next((z for z in found if z[0] > price), None)
+    zone_below = next((z for z in reversed(found) if z[1] < price), None)
 
     def view(x):
         return "up" if x > 0 else "down" if x < 0 else "flat"
@@ -313,8 +360,11 @@ def checks(f: dict, ctx: Context) -> list:
         row("Volatility (ATR, 5 min)", f"{f['atr']:.0f} points", 0, True),
         row("RSI (14)", f"{rsi_now:.0f}", 1 if rsi_now >= 55 else -1 if rsi_now <= 45 else 0, False),
         row("MACD histogram", f"{f['macd_hist']:+.1f}", f["macd_hist"], False),
-        row("Resistance", f"{above[0]:.0f} ({above[1]})" if above else "none above", 0, False),
-        row("Support", f"{below[0]:.0f} ({below[1]})" if below else "none below", 0, False),
+        row("Resistance zone", zone(zone_above), 0, False),
+        row("Support zone", zone(zone_below), 0, False),
+        *([row("Price is inside a zone", zone(inside), 0, False)] if inside else []),
+        row("Resistance level", f"{above[0]:.0f} ({above[1]})" if above else "none above", 0, False),
+        row("Support level", f"{below[0]:.0f} ({below[1]})" if below else "none below", 0, False),
     ]
 
 
@@ -337,11 +387,13 @@ def analyze(bars: list, ctx: Context, p: Params | None = None) -> dict:
     p = p or Params()
     if len(bars) < 2:
         return {"action": "WAIT", "day_type": OPENING, "day_reason": "waiting for candles",
-                "setup": None, "reason": "waiting for candles", "features": {}, "checks": []}
+                "setup": None, "reason": "waiting for candles", "features": {}, "checks": [], "zones": []}
     f = features(bars, ctx)
     day, why = classify(f, p)
+    found = zones(bars, ctx)
     out = {"action": "WAIT", "day_type": day, "day_reason": why, "setup": None,
-           "reason": _waiting_for(day, why, f, ctx), "features": f, "checks": checks(f, ctx)}
+           "reason": _waiting_for(day, why, f, ctx), "features": f, "checks": checks(f, ctx, found),
+           "zones": found}
     if not p.first_entry_min <= f["minute"] <= p.last_entry_min:
         out["reason"] = f"New trades only from {_clock(p.first_entry_min)} to {_clock(p.last_entry_min)}"
         return out
@@ -352,6 +404,9 @@ def analyze(bars: list, ctx: Context, p: Params | None = None) -> dict:
         out["reason"] = f"{s['why']}, but the 9, 20 and 50 EMAs do not agree yet"
         return out
     stop = p.stop_atr * f["atr"]
+    if p.zone_room and room_to_zone(f["price"], s["dir"], found) < stop:
+        out["reason"] = f"{s['why']}, but a zone is in the way, closer than the stop"
+        return out
     out.update(action="BUY_CE" if s["dir"] > 0 else "BUY_PE", setup=s["name"], reason=s["why"],
                stop_points=stop, target_points=stop * p.target_r)
     return out
