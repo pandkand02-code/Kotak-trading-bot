@@ -230,7 +230,7 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
   </div>
 </div>
 
-<div id="lossOffBar" role="status" style="display:none;background:var(--red);color:#fff;text-align:center;font-size:12px;font-weight:700;padding:6px 10px">DAILY LOSS LIMIT IS OFF. Each trade still has its own stop loss.</div>
+<div id="lossOffBar" role="status" style="display:none;background:var(--red);color:#fff;text-align:center;font-size:12px;font-weight:700;padding:6px 10px"></div>
 
 <!-- STATS -->
 <div class="stats">
@@ -402,7 +402,7 @@ input[type=range]{padding:4px 0;background:transparent;border:none;margin-bottom
           <button id="lossLimitBtn" type="button" onclick="toggleLossLimit()" aria-pressed="false"
                   style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--green);
                          background:transparent;color:var(--green);font-size:13px;text-align:left;cursor:pointer">
-            ☐ Turn off daily loss limit (now ON)
+            ☐ Daily loss limit: OFF
           </button>
         </div>
         <div class="sl-row" style="display:flex;align-items:center;gap:8px">
@@ -2377,31 +2377,36 @@ function toggleBypassWindow(){
   }
 }
 
-// Checked = the daily loss limit is off. The server holds and enforces the
-// setting; this only shows it.
+// Checked = the daily loss limit is on. It is off unless switched on here. The
+// server holds and enforces the setting; this only shows it.
 G.risk = null;
 function renderLossLimit(){
+  if(!G.risk) return;
   const btn = document.getElementById('lossLimitBtn');
-  const off = !!G.risk && G.risk.loss_limit_on === false;
-  const pct = G.risk?.caps?.daily_loss_pct;
-  btn.setAttribute('aria-pressed', String(off));
-  btn.textContent = off ? '☑ DAILY LOSS LIMIT OFF — tap to turn it back on'
-                        : `☐ Turn off daily loss limit (now ON${pct ? ', stops new trades at -'+pct+'%' : ''})`;
-  btn.style.background = off ? 'var(--red)' : 'transparent';
-  btn.style.color = off ? '#fff' : 'var(--green)';
-  btn.style.borderColor = off ? 'var(--red)' : 'var(--green)';
-  document.getElementById('lossOffBar').style.display = off ? 'block' : 'none';
+  const on = G.risk.loss_limit_on === true;
+  const pct = G.risk.caps.daily_loss_pct;
+  btn.setAttribute('aria-pressed', String(on));
+  btn.textContent = on ? `☑ Daily loss limit: ON (no new trades once the day is down ${pct}%)`
+                       : '☐ Daily loss limit: OFF (tap to turn on)';
+  btn.style.background = on ? 'var(--green)' : 'transparent';
+  btn.style.color = on ? '#000' : 'var(--gold)';
+  btn.style.borderColor = on ? 'var(--green)' : 'var(--gold)';
+  const bar = document.getElementById('lossOffBar'), lost = G.risk.realised_pnl;
+  bar.style.display = !on && lost < 0 ? 'block' : 'none';
+  bar.textContent = `BOOKED LOSS TODAY ₹${Math.abs(lost).toFixed(0)}`
+    + (G.risk.day_start > 0 ? ` (${Math.abs(G.risk.realised_pnl_pct).toFixed(1)}% of today's starting wallet)` : '')
+    + '. Daily loss limit is off.';
 }
 async function toggleLossLimit(){
   if(!G.sid){ log('Log in first to change the daily loss limit.','warn'); return; }
   if(!G.risk) return;
-  const enabled = G.risk.loss_limit_on === false;
+  const enabled = !G.risk.loss_limit_on;
   const btn = document.getElementById('lossLimitBtn');
   btn.disabled = true;
   try{
     const r = await api('/risk/loss_limit',{session_id:G.sid, enabled});
     G.risk = r.state;
-    log(enabled ? 'Daily loss limit is ON again.' : '⚠ Daily loss limit is OFF. Each trade still has its own stop loss.', enabled?'success':'warn');
+    log(enabled ? 'Daily loss limit is ON.' : '⚠ Daily loss limit is OFF. Each trade still has its own stop loss.', enabled?'success':'warn');
   }catch(e){ log('Daily loss limit NOT changed: '+e.message,'error'); }
   btn.disabled = false;
   renderLossLimit();

@@ -37,6 +37,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 TICK = 0.05
 ENTRY_TIMEOUT_S = 8.0      # cancel whatever part of an entry hasn't filled by now
+TARGET_TIMEOUT_S = 1.5   # how long a target exit holds out for the target price
 EXIT_TIMEOUT_S = 2.5       # re-price an exit that hasn't filled by now
 CANCEL_RETRY_S = 3.0
 UNKNOWN_ORDER_S = 6.0      # an untraceable order this old never reached Kotak
@@ -153,6 +154,11 @@ def parse_position(row: dict, ltp: float = 0.0) -> dict:
     }
 
 
+def open_cost(positions) -> float:
+    """Premium tied up in positions still held."""
+    return sum(p["net_qty"] * p["avg_price"] for p in positions if p["net_qty"] > 0)
+
+
 # ── prices ───────────────────────────────────────────────────────────────────
 
 def protection_pct(ltp: float) -> float:
@@ -177,6 +183,12 @@ def exit_price(ltp: float, attempt: int) -> float:
     band = min(protection_pct(ltp) * (1 + attempt), 50.0)
     raw = ltp * (1 - band / 100.0)
     return max(TICK, round(math.floor(raw / TICK + 1e-9) * TICK, 2))
+
+
+def target_price(avg: float, tp_pct: float) -> float:
+    """The target, on a price the exchange accepts and always above the entry."""
+    ticks = max(round(avg * (1 + tp_pct / 100.0) / TICK), math.floor(avg / TICK + 1e-9) + 1)
+    return round(ticks * TICK, 2)
 
 
 def ist_minutes(ts: float) -> int:
@@ -308,7 +320,7 @@ class TradeManager:
         if rows is None:
             return None
         realised = round(sum(parse_position(r)["realised"] for r in rows), 2)
-        self.risk.sync_realised_pnl(realised)
+        self.risk.sync_realised_pnl(realised, open_cost(map(parse_position, rows)))
         self._risk_synced[sid] = self.clock()
         return realised
 
@@ -407,10 +419,10 @@ class TradeManager:
         return hit
 
     # ── sending orders ───────────────────────────────────────────────────
-    async def _send(self, t: dict, side: str, qty: int, price: float) -> None:
+    async def _send(self, t: dict, side: str, qty: int, price: float, at_target: bool = False) -> None:
         now = self.clock()
         order = {"tag": "nx" + uuid.uuid4().hex[:14], "side": side, "qty": qty,
-                 "price": price, "order_no": "", "state": "unknown", "sent_at": now,
+                 "price": price, "order_no": "", "state": "unknown", "sent_at": now, "at_target": at_target,
                  "cancel_at": 0.0, "filled": 0, "avg": 0.0, "reason": ""}
         t["order"] = order
         self._save()   # before the request, so a crash here can still be reconciled
@@ -487,7 +499,8 @@ class TradeManager:
                 return   # filled, but the average price hasn't landed yet
             o["state"] = row["state"]
             return
-        limit = ENTRY_TIMEOUT_S if o["side"] == "B" else EXIT_TIMEOUT_S
+        limit = (ENTRY_TIMEOUT_S if o["side"] == "B"
+                 else TARGET_TIMEOUT_S if o.get("at_target") else EXIT_TIMEOUT_S)
         wants_out = o["side"] == "B" and t["exit_reason"]
         if (now - o["sent_at"] > limit or wants_out) and now - o["cancel_at"] > CANCEL_RETRY_S:
             o["cancel_at"] = now
@@ -553,7 +566,8 @@ class TradeManager:
             reason = t["exit_reason"] or self._exit_signal(t, ltp, now)
             if not reason or not market_open(now):
                 return
-            t.update(state=EXITING, exit_reason=reason, order=None, attempt=0, rejects=0, next_try=0.0)
+            t.update(state=EXITING, exit_reason=reason, order=None, attempt=0, rejects=0,
+                     next_try=0.0, target_tried=False)
             self._save()
 
         if t["state"] == EXITING:
@@ -563,7 +577,7 @@ class TradeManager:
         avg = o["avg"] or o["price"]
         t.update(state=OPEN, filled=o["filled"], entry_avg=avg, opened_at=self.clock(),
                  order=None, max_ltp=avg,
-                 tp=round(avg * (1 + t["tp_pct"] / 100.0), 2),
+                 tp=target_price(avg, t["tp_pct"]),
                  sl=round(avg * (1 - t["sl_pct"] / 100.0), 2))
         t["initial_sl"] = t["sl"]
         self._save()
@@ -656,7 +670,8 @@ class TradeManager:
                 t["exited"] += o["filled"]
                 t["exit_value"] += o["filled"] * (o["avg"] or o["price"])
             t["order"] = None
-            t["attempt"] += 1
+            if not o.get("at_target"):
+                t["attempt"] += 1      # the first ordinary exit starts at the normal band
             if o["state"] == "rejected":
                 # A price further from LTP could be the reason, so start again
                 # at the normal band.
@@ -690,6 +705,13 @@ class TradeManager:
             if t["state"] != EXITING:
                 return
             left = held
+        if t["exit_reason"] == "TARGET" and not t.get("target_tried"):
+            # Ask for the target price itself: the exchange fills at that or
+            # better. If buyers have already gone, take the next best price
+            # rather than let the profit slip.
+            t["target_tried"] = True
+            await self._send(t, "S", left, t["tp"], at_target=True)
+            return
         await self._send(t, "S", left, exit_price(t["ltp"] or t["entry_avg"], t["attempt"]))
 
     # ── loop ─────────────────────────────────────────────────────────────
@@ -707,9 +729,9 @@ class TradeManager:
                 raise
             except Exception:
                 logger.exception("[exec] monitor step failed")
-            # Follow a live order closely; otherwise check prices once a second.
+            # Follow a live order closely; otherwise check prices twice a second.
             busy = any(t["order"] or t["state"] == EXITING for t in self.active())
-            await asyncio.sleep(max(0.05, (0.4 if busy else 1.0) - (time.monotonic() - started)))
+            await asyncio.sleep(max(0.05, (0.3 if busy else 0.5) - (time.monotonic() - started)))
 
     async def tick(self) -> None:
         async with self._step_lock:
@@ -775,7 +797,7 @@ class TradeManager:
         pos = [parse_position(r, ltps.get(str(r.get("tok") or ""), 0.0)) for r in rows]
         realised = round(sum(p["realised"] for p in pos), 2)
         unrealised = round(sum(p["unrealised"] for p in pos), 2)
-        self.risk.sync_realised_pnl(realised)
+        self.risk.sync_realised_pnl(realised, open_cost(pos))
         return {
             "ok": True, "positions": pos, "orders": orders,
             "realised": realised, "unrealised": unrealised,
