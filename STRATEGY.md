@@ -14,7 +14,7 @@
 - Entries from 09:45 to 14:30, at most 3 a day, only within 90 seconds of a candle closing.
 - Stop is 2 x ATR and target 6 x ATR on the index, converted to option premium for the contract being bought. These replace the page's sliders for automatic trades.
 - Missing, late or broken candle data means no trade.
-- RSI, MACD, support and resistance are shown on the page but do not decide trades, because they did not help in testing.
+- RSI, MACD, support and resistance levels and zones are shown on the page but do not decide trades, because they did not help in testing.
 - Nothing else can open an automatic trade. Every decision shows its reason.
 - Volume confirmation is not used: the index has no traded volume of its own.
 
@@ -57,13 +57,39 @@ Average per trade. 2017 to 2021 uses estimated option prices; the others use rea
 
 A condition was kept only if it helped in both of the first two periods. "On the right side of the day's average" is already part of recognising a trend. The EMA gain is small and could be luck: ten conditions were tried.
 
+### Support and resistance zones
+
+Zones are built from turning points: the highest or lowest price of the 30 minutes either side, on today's chart and the ten sessions before. Three or more turns within 8% of a usual day's range make a zone. They are shown on the page and **do not decide trades, because they did not improve results**.
+
+Eight rules were tried, each with zones of at least 3 and at least 4 turns, so 16 versions. Four went through to judging because they looked useful on 2017 to 2021 and again on 2022 to 2023. They were then judged once on 2024 to July 2026, and on SENSEX (August 2023 to July 2026), which had never been used for choosing anything. Real option prices, one lot, after costs. "Luck" is the chance that a rule's average is really no better than today's.
+
+| Rule | NIFTY avg | NIFTY total | Luck | SENSEX avg | SENSEX total | Luck |
+|---|---|---|---|---|---|---|
+| Today's strategy | -0.56% | -Rs 21,334 | | +1.09% | -Rs 6,328 | |
+| Skip if a zone is closer than the stop | -1.21% | -Rs 23,549 | 69% | +2.62% | +Rs 27,642 | 12% |
+| Skip if the price is inside a zone | -0.97% | -Rs 32,183 | 80% | +1.26% | -Rs 10,812 | 36% |
+| Also trade breakouts of zones with the trend | -0.94% | -Rs 12,292 | 71% | +0.66% | -Rs 496 | 72% |
+| Also trade bounces off zones with the trend | -1.28% | -Rs 24,150 | 91% | +0.83% | -Rs 7,023 | 68% |
+
+Buying what Rs 3,612 can afford:
+
+| Rule | NIFTY total | Luck | SENSEX total | Luck |
+|---|---|---|---|---|
+| Today's strategy | -Rs 9,866 | | +Rs 8,916 | |
+| Skip if a zone is closer than the stop | -Rs 12,288 | 71% | +Rs 19,009 | 22% |
+| Skip if the price is inside a zone | -Rs 12,299 | 79% | +Rs 12,204 | 18% |
+| Also trade breakouts of zones with the trend | -Rs 16,114 | 75% | +Rs 11,560 | 66% |
+| Also trade bounces off zones with the trend | -Rs 13,600 | 92% | +Rs 8,676 | 68% |
+
+The one hopeful number is the first rule on SENSEX. It had a 12% chance of being luck on its own; with four rules judged there, the chance that at least one looks that good by luck is about 40%. The same rule made NIFTY worse. Rules dropped earlier: bouncing off zones on non-trending days, breakouts on any day, break and retest, and needing a zone behind the entry.
+
 ### Range, choppy, quiet and volatile days
 
 Five approaches were tried: Bollinger band with RSI, fading the day's edges back to its average, rejection at pivots, breakout from a tight range, and an EMA cross with MACD and RSI. On range days all five lost or broke even in both 2017 to 2021 and 2022 to 2023. On the other days none was convincingly positive in both; the closest, the EMA cross on choppy days, had 24 trades in 2022 to 2023 and lost Rs 939. So the bot waits.
 
 ### What the test cannot show
 
-Live spreads and missed fills, SENSEX, and 74 signals from 2024 onwards with no option candle to price them. The base rules had already been run on 2024 to 2026 once, so that period is no longer fully unseen.
+Live spreads and missed fills, and 74 signals from 2024 onwards with no option candle to price them. The base rules had already been run on 2024 to 2026 once, so that period is no longer fully unseen.
 
 **Position size matters more than the signal.** Automatic trades are limited to one lot (`AUTO_MAX_LOTS` in `main.py`).
 
@@ -74,6 +100,7 @@ git clone --depth 1 https://github.com/technovusin/nifty50-historical-data
 python3 strategy_backtest.py nifty50-historical-data --from 2024-01-01
 python3 strategy_backtest.py nifty50-historical-data --from 2024-01-01 --options OPTION_DIR
 python3 strategy_backtest.py nifty50-historical-data --from 2024-01-01 --options OPTION_DIR --wallet 3612
+python3 strategy_backtest.py SENSEX.parquet --market SENSEX --options SENSEX_OPTION_DIR --zone-room
 python3 -m unittest discover -s tests
 ```
 

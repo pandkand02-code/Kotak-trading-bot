@@ -71,6 +71,25 @@ class Strategy(unittest.TestCase):
             elif before != "WAIT":
                 self.assertNotEqual(order, 1)
 
+    def test_zones_come_from_repeated_turns_without_looking_ahead(self):
+        found = strategy.zones([], self.ctx)
+        self.assertTrue(found)
+        width = strategy.ZONE_WIDTH * self.ctx.avg_day_range
+        self.assertTrue(all(n >= strategy.ZONE_TOUCHES and hi - lo <= width for lo, hi, n in found))
+        bars = trending()
+        peak = max(range(6, 40), key=lambda i: bars[i]["h"] if bars[i]["h"] >= max(
+            b["h"] for b in bars[i - 6:i + 7]) else 0)
+        self.assertNotIn(bars[peak]["h"], strategy.turning_points(bars[:peak + 6]))
+        self.assertIn(bars[peak]["h"], strategy.turning_points(bars[:peak + 7]))
+
+    def test_zones_are_shown_but_do_not_decide(self):
+        self.assertFalse(strategy.Params().zone_room)
+        shown = {c["name"]: c["used"] for c in self.signals(trending())[40]["checks"]}
+        self.assertIs(shown["Resistance zone"], False)
+        self.assertIs(shown["Support zone"], False)
+        self.assertEqual(strategy.room_to_zone(100, 1, [(90, 95, 3), (110, 112, 3)]), 10)
+        self.assertEqual(strategy.room_to_zone(100, -1, [(90, 95, 3), (110, 112, 3)]), 5)
+
     def test_every_decision_explains_itself(self):
         for s in self.signals(trending())[30:]:
             self.assertTrue(s["reason"])

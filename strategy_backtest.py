@@ -2,11 +2,11 @@
 """
 Backtest for strategy.py on 1-minute NIFTY candles.
 
-    python3 strategy_backtest.py DATA_DIR [--from 2017-01-01] [--to 2026-12-31]
+    python3 strategy_backtest.py DATA [--from 2017-01-01] [--to 2026-12-31]
                                  [--setups orb,pullback,level_break] [--lots 1]
-                                 [--options OPTION_DIR]
+                                 [--options OPTION_DIR] [--market SENSEX] [--zone-room]
 
-DATA_DIR holds CSV files (searched recursively) with the columns Timestamp
+DATA holds CSV files (searched recursively) with the columns Timestamp
 (IST), Open, High, Low, Close, for example a clone of
 https://github.com/technovusin/nifty50-historical-data
 
@@ -44,7 +44,14 @@ STT_SELL = 0.0015
 EXCHANGE = 0.0003553
 GST = 0.18
 STAMP_BUY = 0.00003
-LOT = 65                   # today's lot size, used for every year
+MARKETS = {"NIFTY": (50, 65), "SENSEX": (100, 20)}    # strike step, today's lot (used for every year)
+STEP, LOT = MARKETS["NIFTY"]
+
+
+def set_market(name: str) -> None:
+    global STEP, LOT
+    STEP, LOT = MARKETS[name]
+
 TUESDAY_EXPIRY_FROM = date(2025, 9, 1)
 
 
@@ -59,6 +66,19 @@ def load(folder: str) -> list:
                 if strategy.SESSION_START <= m < 15 * 60 + 30:
                     days[ts.date()][m] = tuple(float(row[k]) for k in ("Open", "High", "Low", "Close"))
     return [(d, [(m, *days[d][m]) for m in sorted(days[d])]) for d in sorted(days) if len(days[d]) >= 360]
+
+
+def load_parquet(path: str) -> list:
+    """Same as load(), from an index file of the option dataset, such as index/SENSEX.parquet."""
+    import pandas as pd
+    d = pd.read_parquet(path)
+    d["m"] = d["timestamp"].dt.hour * 60 + d["timestamp"].dt.minute
+    d = d[(d["m"] >= strategy.SESSION_START) & (d["m"] < 15 * 60 + 30)].drop_duplicates("timestamp")
+    out = []
+    for day, g in d.sort_values("timestamp").groupby("trading_day"):
+        if len(g) >= 360:
+            out.append((date.fromisoformat(day), list(zip(*(g[k].tolist() for k in ("m", "open", "high", "low", "close"))))))
+    return out
 
 
 def five_minute(minutes: list) -> list:
@@ -118,10 +138,10 @@ def trade(day: date, minutes: list, sig: dict, vol: float, options: str | None =
     side = "CE" if sig["action"] == "BUY_CE" else "PE"
     up = side == "CE"
     spot = minutes[i][1]
-    strike = round(spot / 50) * 50
+    strike = round(spot / STEP) * STEP
     if wallet:      # like the bot: the strike closest to the money that one lot can afford
         for step in range(60):
-            k = strike + (50 if up else -50) * step
+            k = strike + (STEP if up else -STEP) * step
             _, quotes = real_candles(options, day, k, side)
             q = quotes.get(minutes[i][0])
             if q and q[0] * LOT <= wallet * 0.95:
@@ -169,7 +189,7 @@ def trade(day: date, minutes: list, sig: dict, vol: float, options: str | None =
     return {"day": day, "setup": sig["setup"], "side": side, "day_type": sig["day_type"], "exit": how,
             "exit_min": m, "premium": buy, "points": sell - buy - charges, "ret": (sell - buy - charges) / buy,
             "gross": out / mid - 1, "expiry_day": to_expiry < 1440, "sl_pct": exits["sl_pct"],
-            "otm": abs(strike - round(spot / 50) * 50)}
+            "otm": abs(strike - round(spot / STEP) * STEP)}
 
 
 def run_day(job: tuple) -> tuple:
@@ -197,7 +217,8 @@ def run_day(job: tuple) -> tuple:
 
 
 def backtest(data: list, params, start: date, end: date, options: str | None = None,
-             wallet: float = 0) -> list:
+             wallet: float = 0, market: str = "NIFTY") -> list:
+    set_market(market)
     bars = [five_minute(m) for _, m in data]
     closes = [m[-1][4] for _, m in data]
     jobs = []
@@ -208,7 +229,7 @@ def backtest(data: list, params, start: date, end: date, options: str | None = N
             if minutes_to_expiry(day, 555) < 1440:
                 vol *= 1.7        # real expiry-day options carry much higher volatility
             jobs.append((day, minutes, bars[i - 14:i] if i >= 14 else bars[:i], vol, params, options, wallet))
-    with Pool() as pool:
+    with Pool(initializer=set_market, initargs=(market,)) as pool:
         return pool.map(run_day, jobs, chunksize=20)
 
 
@@ -265,18 +286,23 @@ def report(results: list, lots: int) -> None:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
-    ap.add_argument("data_dir")
+    ap.add_argument("data", metavar="DATA", help="folder of 1-minute CSV files, or an index .parquet file")
     ap.add_argument("--from", dest="start", type=date.fromisoformat, default=date(2000, 1, 1))
     ap.add_argument("--to", dest="end", type=date.fromisoformat, default=date(2100, 1, 1))
     ap.add_argument("--setups", default=",".join(strategy.Params().setups),
                     help="comma separated, from: " + ", ".join(strategy.ALL_SETUPS))
     ap.add_argument("--options", help="folder of real option candles, one parquet per expiry")
+    ap.add_argument("--market", choices=MARKETS, default="NIFTY", help="SENSEX needs --options")
+    ap.add_argument("--zone-room", action="store_true",
+                    help="skip trades with a support or resistance zone closer than the stop")
     ap.add_argument("--wallet", type=float, default=0,
                     help="with --options: buy the nearest strike this many rupees can afford, not at-the-money")
     ap.add_argument("--lots", type=int, default=1)
     a = ap.parse_args()
-    if a.wallet and not a.options:
-        ap.error("--wallet needs --options")
+    if (a.wallet or a.market != "NIFTY") and not a.options:
+        ap.error("--wallet and --market SENSEX need --options")
     print("Option prices are " + ("real 1-minute candles.\n" if a.options else
           "ESTIMATED, not real history. See the note at the top of this file.\n"))
-    report(backtest(load(a.data_dir), strategy.Params(setups=tuple(a.setups.split(","))), a.start, a.end, a.options, a.wallet), a.lots)
+    history = load_parquet(a.data) if a.data.endswith(".parquet") else load(a.data)
+    params = strategy.Params(setups=tuple(a.setups.split(",")), zone_room=a.zone_room)
+    report(backtest(history, params, a.start, a.end, a.options, a.wallet, a.market), a.lots)
