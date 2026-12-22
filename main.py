@@ -203,16 +203,128 @@ def _sessions_load() -> None:
 async def _on_startup():
     _sessions_load()
     _news_db_init()
+    trade_manager.ensure_running()   # resume stops for trades left open by a restart
 
 from streamer import KotakStreamer
 streamers: dict[str, KotakStreamer] = {}
 
 from scrip import ScripMaster
 from risk import RiskEngine
+from execution import TradeManager, num
 from ticks import TickRecorder
 scrip_master = ScripMaster()
-risk_engine = RiskEngine()
+risk_engine = RiskEngine(settings_path=os.environ.get("RISK_SETTINGS_FILE", "risk_settings.json"))
 tick_recorder = TickRecorder()
+
+# One pooled client for Kotak calls. Opening a new HTTPS connection for every
+# request adds a TLS handshake to each order and price check.
+_kotak_client: httpx.AsyncClient | None = None
+
+def kotak_client() -> httpx.AsyncClient:
+    global _kotak_client
+    if _kotak_client is None or _kotak_client.is_closed:
+        _kotak_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60),
+        )
+    return _kotak_client
+
+@app.on_event("shutdown")
+async def _on_shutdown():
+    if _kotak_client is not None:
+        await _kotak_client.aclose()
+
+def _book_headers(sess: dict) -> dict:
+    return {"Auth": sess["session_token"], "Sid": sess["session_sid"], "neo-fin-key": NEO_FIN_KEY}
+
+async def _kotak_book(sess: dict, name: str) -> list[dict]:
+    """Read orders, positions or trades. An empty book is [], and anything that
+    can't be trusted (error, expired login, odd shape) raises."""
+    r = await kotak_client().get(f"{sess['base_url']}/quick/user/{name}", headers=_book_headers(sess))
+    data, err = safe_json(r)
+    if err or not isinstance(data, dict):
+        raise RuntimeError(err or "unexpected reply shape")
+    rows = data.get("data")
+    if str(data.get("stat", "Ok")).lower() == "ok" and isinstance(rows, list):
+        return [x for x in rows if isinstance(x, dict)]
+    text = " ".join(str(data.get(k) or "") for k in ("emsg", "errMsg", "message", "stat")).lower()
+    if r.status_code < 500 and any(s in text for s in ("no data", "no record", "no position", "no order")):
+        return []
+    raise RuntimeError(f"HTTP {r.status_code}: {str(data)[:200]}")
+
+async def _option_ltps(sess: dict, legs: list[tuple[str, str]]) -> dict[str, float]:
+    """LTP for many contracts, 50 per request. Contracts Kotak leaves out of a
+    batch reply are asked for one at a time; ones with no price are omitted."""
+    c = kotak_client()
+    legs = list(dict.fromkeys(legs))
+    out: dict[str, float] = {}
+
+    async def batch(part):
+        data, err = await _fetch_batch_quotes(c, sess, [f"{seg}|{tok}" for seg, tok in part], "ltp")
+        if err or not isinstance(data, list):
+            return
+        wanted = {tok for _, tok in part}
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            tok = str(item.get("exchange_token") or "")
+            if not tok and len(part) == 1:
+                tok = part[0][1]
+            ltp = num(item.get("ltp"))
+            if tok in wanted and ltp > 0:
+                out[tok] = ltp
+
+    await asyncio.gather(*[batch(legs[i:i + 50]) for i in range(0, len(legs), 50)])
+    missing = [leg for leg in legs if leg[1] not in out]
+    if len(legs) > 1 and missing and (not out or len(missing) <= 8):
+        for i in range(0, len(missing), 8):
+            part = missing[i:i + 8]
+            got = await asyncio.gather(*[_ltp_via_script_details(c, sess, tok, seg) for seg, tok in part])
+            out.update({tok: ltp for (_, tok), (ltp, _e) in zip(part, got) if ltp and ltp > 0})
+            if i + 8 < len(missing):
+                await asyncio.sleep(1.0)
+    return out
+
+class KotakBroker:
+    """What execution.TradeManager needs from Kotak."""
+
+    async def place(self, sess: dict, o: dict) -> dict:
+        if not rl.check_order():
+            return {"outcome": "rejected", "reason": "too many orders this minute"}
+        res = await _place_order(sess, OrderRequest(
+            session_id="", trading_symbol=o["symbol"], transaction_type=o["side"],
+            quantity=str(o["qty"]), order_type="L", price=f"{o['price']:.2f}",
+            product=o["product"], exchange_segment=o["segment"],
+            lot_size=o["lot_size"], tag=o["tag"]))
+        if res.get("stat") == "Ok" and res.get("nOrdNo"):
+            return {"outcome": "accepted", "order_no": res["nOrdNo"], "qty": res.get("placed_qty")}
+        reason = str(res.get("emsg") or res.get("errMsg") or res.get("message") or res.get("error") or "")
+        # Only a parsed refusal, or a connection that never opened, proves the
+        # order isn't live. Everything else has to be looked up.
+        refused = res.get("stat") not in (None, "Ok") and "error" not in res and "raw" not in res
+        never_sent = reason.startswith(("ConnectError", "ConnectTimeout", "PoolTimeout"))
+        return {"outcome": "rejected" if refused or never_sent else "unknown",
+                "reason": reason or "Kotak refused the order"}
+
+    async def cancel(self, sess: dict, order_no: str) -> None:
+        await _cancel_order(sess, order_no)
+
+    async def order_book(self, sess: dict):
+        return await _kotak_book(sess, "orders")
+
+    async def positions(self, sess: dict):
+        return await _kotak_book(sess, "positions")
+
+    async def quotes(self, sess: dict, legs: list[tuple[str, str]]) -> dict[str, float]:
+        return await _option_ltps(sess, legs)
+
+async def _notify_trade(text: str) -> None:
+    await _send_telegram_message(html.escape(text))
+
+trade_manager = TradeManager(
+    KotakBroker(), risk_engine, sessions,
+    os.environ.get("TRADES_FILE", "trades_state.json"), notify=_notify_trade,
+)
 
 async def get_streamer(sid: str) -> KotakStreamer:
     sess = get_session(sid)
@@ -241,6 +353,7 @@ class LoginRequest(BaseModel):
 
 class ValidateRequest(BaseModel):
     access_token: str; view_token: str; view_sid: str; mpin: str
+    ucc: str = ""
 
 class SessionRequest(BaseModel):
     session_id: str
@@ -260,6 +373,7 @@ class OrderRequest(BaseModel):
     validity: str = "DAY"; exchange_segment: str = "nse_fo"
     amo: str = "NO"; disclosed_quantity: str = "0"
     market_protection: str = "0"; pf: str = "N"; trigger_price: str = "0"
+    tag: str = ""      # echoed back by Kotak as GuiOrdId; traces an order whose reply was lost
     lot_size: int = 0  # optional; when known, enables auto-retry with a reduced,
                        # exchange-legal quantity if Kotak rejects for exceeding
                        # the per-order "freeze quantity" limit for this scrip.
@@ -338,10 +452,12 @@ async def validate(req: ValidateRequest):
                     "server_id":     d["data"].get("sid", ""),
                     "base_url":      d["data"].get("baseUrl", "https://cis.kotaksecurities.com"),
                     "hsServerId":    d["data"].get("hsServerId", ""),
-                    "created_at":    datetime.now().isoformat()
+                    "created_at":    datetime.now().isoformat(),
+                    "ucc":           req.ucc,
                 }
                 sessions[sid] = blob
                 _sessions_save()
+                trade_manager.adopt_session(sid)
                 return {
                     "success":      True,
                     "session_id":   sid,
@@ -388,6 +504,7 @@ async def auth_rehydrate(req: RehydrateRequest):
         return {"alive": False, "reason": f"expired (age {age_h:.1f}h >= ttl {SESSION_TTL_HOURS}h)"}
     sessions[req.session_id] = blob
     _sessions_save()
+    trade_manager.adopt_session(req.session_id)
     logger.info(f"session rehydrated: {req.session_id} (age {age_h:.1f}h)")
     return {"alive": True, "session_id": req.session_id, "age_hours": round(age_h, 2)}
 
@@ -794,14 +911,10 @@ async def get_option_ltp(req: OptionLtpRequest):
     positions were computing correct SL/TP values but the exit-check code was
     never reached because the LTP fetch always failed first."""
     sess = get_session(req.session_id)
-    async with httpx.AsyncClient(timeout=10) as c:
-        try:
-            ltp, err = await _ltp_via_script_details(c, sess, req.p_symbol, req.exchange)
-            if err or ltp is None:
-                return {"ok": False, "error": err or "no ltp"}
-            return {"ok": True, "ltp": ltp}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
+    ltp, err = await _ltp_via_script_details(kotak_client(), sess, req.p_symbol, req.exchange)
+    if err or ltp is None:
+        return {"ok": False, "error": err or "no ltp"}
+    return {"ok": True, "ltp": ltp}
 
 @app.post("/quotes/ohlc")
 async def get_ohlc(req: QuoteRequest):
@@ -1916,27 +2029,16 @@ async def chain_atm(req: ChainRequest):
         for r in chain_meta["strikes"]
     }
     fo_seg = _fo_segment(req.instrument)
-    async with httpx.AsyncClient(timeout=15) as c:
-        for i in range(0, len(legs), 8):
-            batch = legs[i:i + 8]
-            results = await asyncio.gather(*[
-                _ltp_via_script_details(c, sess, leg["p_symbol"], fo_seg)
-                for _, _, leg in batch
-            ], return_exceptions=True)
-            for (strike_key, side, leg), result in zip(batch, results):
-                if isinstance(result, Exception):
-                    ltp, err = None, str(result)
-                else:
-                    ltp, err = result
-                out_strikes[float(strike_key)][side] = {
-                    "ltp":          ltp if ltp is not None else 0.0,
-                    "p_symbol":     leg["p_symbol"],
-                    "p_trd_symbol": leg["p_trd_symbol"],
-                    "lot_size":     leg["lot_size"],
-                    "error":        err,
-                }
-            if i + 8 < len(legs):
-                await asyncio.sleep(1.0)
+    ltps = await _option_ltps(sess, [(fo_seg, leg["p_symbol"]) for _, _, leg in legs])
+    for strike_key, side, leg in legs:
+        ltp = ltps.get(leg["p_symbol"], 0.0)
+        out_strikes[float(strike_key)][side] = {
+            "ltp":          ltp,
+            "p_symbol":     leg["p_symbol"],
+            "p_trd_symbol": leg["p_trd_symbol"],
+            "lot_size":     leg["lot_size"],
+            "error":        None if ltp > 0 else "no price from Kotak",
+        }
     return {
         "success":    True,
         "instrument": req.instrument,
@@ -2119,12 +2221,6 @@ async def chain_mcx_preview(req: MCXChainPreviewRequest):
         "note":          "READ-ONLY preview — order placement is not wired up for MCX yet.",
     }
 
-class RiskBookRequest(BaseModel):
-    pnl: float
-
-class RiskSyncRequest(BaseModel):
-    realised_pnl: float
-
 class RiskCheckRequest(BaseModel):
     required_margin: float = 0.0
 
@@ -2232,20 +2328,16 @@ async def risk_check(req: RiskCheckRequest):
     ok, reason = risk_engine.can_trade(req.required_margin)
     return {"allowed": ok, "reason": reason, "state": risk_engine.state()}
 
-@app.post("/risk/book")
-async def risk_book(req: RiskBookRequest):
-    risk_engine.book_trade(req.pnl)
-    return {"success": True, "state": risk_engine.state()}
+class LossLimitRequest(BaseModel):
+    session_id: str
+    enabled: bool
 
-@app.post("/risk/sync")
-async def risk_sync(req: RiskSyncRequest):
-    """Authoritative P&L sync from Kotak's own real position data (sellAmt -
-    buyAmt, computed in fetchPos() and confirmed to match the Kotak app exactly).
-    Called periodically by the frontend after every /positions fetch — this is
-    now the sole source of truth for every P&L-based risk cap, replacing the
-    client-estimated per-trade pnl that /risk/book still uses only for trade-
-    count/streak bookkeeping."""
-    risk_engine.sync_realised_pnl(req.realised_pnl)
+@app.post("/risk/loss_limit")
+async def risk_loss_limit(req: LossLimitRequest):
+    get_session(req.session_id)
+    risk_engine.set_loss_limit(req.enabled)
+    if not req.enabled:
+        asyncio.create_task(_notify_trade("Daily loss limit switched OFF. Each trade's own stop loss stays on."))
     return {"success": True, "state": risk_engine.state()}
 
 @app.post("/risk/reset_day")
@@ -2297,7 +2389,10 @@ async def place_order(req: OrderRequest):
             status_code=429,
             detail=f"Order rate limit exceeded. Status: {rl.status()['order_api']}"
         )
-    sess = get_session(req.session_id)
+    return await _place_order(get_session(req.session_id), req)
+
+
+async def _place_order(sess: dict, req: OrderRequest) -> dict:
     result, debug = await _place_order_raw(sess, req)
     if isinstance(result, dict) and result.get("stat") != "Ok":
         # Kotak rejects orders that exceed the exchange's per-order "freeze quantity"
@@ -2327,6 +2422,7 @@ async def place_order(req: OrderRequest):
                     debug.extend(retry_debug)
                     if isinstance(retry_result, dict):
                         retry_result["auto_reduced_from_qty"] = current_qty
+                        retry_result["placed_qty"] = reduced_qty
                         retry_result["debug"] = debug
                         if retry_result.get("stat") == "Ok":
                             logger.info(f"Order placed after freeze-qty auto-reduce: {retry_result}")
@@ -2344,6 +2440,8 @@ async def _place_order_raw(sess: dict, req: OrderRequest):
              "mp": req.market_protection, "pc": req.product, "pf": req.pf,
              "pr": req.price, "pt": req.order_type, "qt": req.quantity,
              "rt": req.validity, "tp": req.trigger_price, "ts": req.trading_symbol, "tt": req.transaction_type}
+    if req.tag:
+        jData["ig"] = req.tag
     debug = []
     url = f"{sess['base_url']}/quick/order/rule/ms/place"
     debug.append({
@@ -2361,67 +2459,122 @@ async def _place_order_raw(sess: dict, req: OrderRequest):
     logger.info(f"order/place pre: ts={req.trading_symbol} tt={req.transaction_type} qt={req.quantity} pt={req.order_type}")
     body = f"jData={json.dumps(jData)}"
     debug[-1]["body_size"] = len(body)
-    async with httpx.AsyncClient(timeout=15) as c:
-        t0 = time.monotonic()
-        try:
-            r = await c.post(url,
-                headers={"accept": "application/json",
-                         "Auth": sess["session_token"], "Sid": sess["session_sid"],
-                         "neo-fin-key": NEO_FIN_KEY,
-                         "Content-Type": "application/x-www-form-urlencoded"},
-                data={"jData": json.dumps(jData)})
-        except httpx.HTTPError as e:
-            debug.append({"step": "transport_error", "kind": type(e).__name__, "msg": str(e)})
-            logger.warning(f"order/place transport_error: {type(e).__name__}: {e}")
-            return {"success": False, "stat": "Not_Ok", "error": f"{type(e).__name__}: {e}"}, debug
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        debug.append({
-            "step":         "http_response",
-            "status_code":  r.status_code,
-            "content_type": r.headers.get("content-type", ""),
-            "body_snippet": (r.text or "")[:500],
-            "elapsed_ms":   elapsed_ms,
-        })
-        result, err = safe_json(r)
-        debug.append({
-            "step":          "parsed",
-            "parser_error":  err,
-            "parsed_keys":   sorted(result.keys()) if isinstance(result, dict) else None,
-            "stat":          result.get("stat") if isinstance(result, dict) else None,
-            "nOrdNo":        result.get("nOrdNo") if isinstance(result, dict) else None,
-            "stCode":        result.get("stCode") if isinstance(result, dict) else None,
-            "emsg":          result.get("emsg") if isinstance(result, dict) else None,
-        })
-        if err:
-            logger.warning(f"order/place parse_error http={r.status_code} err={err}")
-            return {"success": False, "stat": "Not_Ok", "error": err}, debug
-        if isinstance(result, dict) and result.get("stat") == "Ok":
-            logger.info(f"Order placed: {result}")
-            return result, debug
-        logger.warning(
-            f"order/place NOT OK http={r.status_code} stCode={result.get('stCode') if isinstance(result, dict) else '?'} "
-            f"emsg={result.get('emsg') if isinstance(result, dict) else '?'}"
-        )
-        if isinstance(result, dict):
-            return result, debug
-        return {"success": False, "stat": "Not_Ok", "raw": result}, debug
+    t0 = time.monotonic()
+    try:
+        r = await kotak_client().post(url,
+            headers={"accept": "application/json",
+                     "Auth": sess["session_token"], "Sid": sess["session_sid"],
+                     "neo-fin-key": NEO_FIN_KEY,
+                     "Content-Type": "application/x-www-form-urlencoded"},
+            data={"jData": json.dumps(jData)})
+    except httpx.HTTPError as e:
+        debug.append({"step": "transport_error", "kind": type(e).__name__, "msg": str(e)})
+        logger.warning(f"order/place transport_error: {type(e).__name__}: {e}")
+        return {"success": False, "stat": "Not_Ok", "error": f"{type(e).__name__}: {e}"}, debug
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    debug.append({
+        "step":         "http_response",
+        "status_code":  r.status_code,
+        "content_type": r.headers.get("content-type", ""),
+        "body_snippet": (r.text or "")[:500],
+        "elapsed_ms":   elapsed_ms,
+    })
+    result, err = safe_json(r)
+    debug.append({
+        "step":          "parsed",
+        "parser_error":  err,
+        "parsed_keys":   sorted(result.keys()) if isinstance(result, dict) else None,
+        "stat":          result.get("stat") if isinstance(result, dict) else None,
+        "nOrdNo":        result.get("nOrdNo") if isinstance(result, dict) else None,
+        "stCode":        result.get("stCode") if isinstance(result, dict) else None,
+        "emsg":          result.get("emsg") if isinstance(result, dict) else None,
+    })
+    if err:
+        logger.warning(f"order/place parse_error http={r.status_code} err={err}")
+        return {"success": False, "stat": "Not_Ok", "error": err}, debug
+    if isinstance(result, dict) and result.get("stat") == "Ok":
+        logger.info(f"Order placed: {result}")
+        return result, debug
+    logger.warning(
+        f"order/place NOT OK http={r.status_code} stCode={result.get('stCode') if isinstance(result, dict) else '?'} "
+        f"emsg={result.get('emsg') if isinstance(result, dict) else '?'}"
+    )
+    if isinstance(result, dict):
+        return result, debug
+    return {"success": False, "stat": "Not_Ok", "raw": result}, debug
 
 @app.post("/orders/cancel")
 async def cancel_order(req: CancelRequest):
-    sess = get_session(req.session_id)
-    async with httpx.AsyncClient(timeout=15) as c:
-        try:
-            r = await c.post(f"{sess['base_url']}/quick/order/cancel",
-                headers={"accept": "application/json",
-                         "Auth": sess["session_token"], "Sid": sess["session_sid"],
-                         "neo-fin-key": NEO_FIN_KEY, "Content-Type": "application/x-www-form-urlencoded"},
-                data={"jData": json.dumps({"am": req.am, "on": req.order_no})})
-            data, err = safe_json(r)
-            if err:
-                return {"success": False, "error": err}
-            return data
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
+    return await _cancel_order(get_session(req.session_id), req.order_no, req.am)
+
+async def _cancel_order(sess: dict, order_no: str, am: str = "NO"):
+    try:
+        r = await kotak_client().post(f"{sess['base_url']}/quick/order/cancel",
+            headers={"accept": "application/json", **_book_headers(sess),
+                     "Content-Type": "application/x-www-form-urlencoded"},
+            data={"jData": json.dumps({"am": am, "on": order_no})})
+        data, err = safe_json(r)
+        if err:
+            return {"success": False, "error": err}
+        return data
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+class TradesRequest(BaseModel):
+    session_id: str
+    account: bool = True
+
+class TradeEnterRequest(BaseModel):
+    session_id: str
+    instrument: str = "NIFTY"
+    strike: float
+    side: str
+    lots: int = 1
+    tp_pct: float = 3.0
+    sl_pct: float = 3.5
+    max_slippage_pct: float = 2.0
+
+class TradeExitRequest(BaseModel):
+    session_id: str
+    trade_id: str = ""     # empty means every open trade
+
+@app.post("/live/state")
+async def live_state(req: TradesRequest):
+    """Everything the page shows about live trading, straight from Kotak: tracked
+    trades, positions with P&L, and the order book."""
+    get_session(req.session_id)
+    trade_manager.ensure_running()
+    out = trade_manager.trades_view(req.session_id)
+    out["account"] = await trade_manager.account(req.session_id) if req.account else None
+    out["risk"] = risk_engine.state()
+    return out
+
+@app.post("/live/enter")
+async def live_enter(req: TradeEnterRequest):
+    """Manual BUY from the option chain, resolved and priced in one request."""
+    if req.lots < 1:
+        return {"success": False, "stage": "order", "error": "lots must be at least 1"}
+    leg = await resolve_strike(ResolveStrikeRequest(
+        session_id=req.session_id, instrument=req.instrument, strike=req.strike, side=req.side))
+    if not leg.get("ok"):
+        return {"success": False, "stage": "resolve", "error": leg.get("error")}
+    lot = int(leg.get("lot_size") or 0)
+    if lot <= 0:
+        return {"success": False, "stage": "resolve", "error": "Kotak's contract list has no lot size for this strike"}
+    res = await trade_manager.enter(
+        req.session_id, symbol=leg["p_trd_symbol"], segment=leg["exchange_segment"],
+        token=leg["p_symbol"], side=leg["side"], qty=req.lots * lot, lot_size=lot,
+        price=_entry_limit(leg["ltp"], req.max_slippage_pct), tp_pct=req.tp_pct, sl_pct=req.sl_pct)
+    return {"stage": "order", **res}
+
+@app.post("/live/exit")
+async def live_exit(req: TradeExitRequest):
+    get_session(req.session_id)
+    ids = await trade_manager.request_exit(req.trade_id or None)
+    return {"success": bool(ids), "closing": ids}
+
+def _entry_limit(ltp: float, slippage_pct: float) -> float:
+    return max(0.05, _round_to_tick(ltp * (1 + max(0.0, slippage_pct) / 100.0)))
 
 class OptionFullLeg(BaseModel):
     p_symbol: str
@@ -2561,8 +2714,7 @@ async def _select_affordable_option(
     if wallet <= 0:
         return {"success": False, "error": "wallet is zero; refresh wallet/login again", "wallet": wallet}
     if spot <= 0:
-        async with httpx.AsyncClient(timeout=10) as c:
-            spot_ltp, err = await _ltp_via_script_details(c, sess, inst["neo_symbol"], inst["exchange_segment"])
+        spot_ltp, err = await _ltp_via_script_details(kotak_client(), sess, inst["neo_symbol"], inst["exchange_segment"])
         if not spot_ltp or spot_ltp <= 0:
             return {"success": False, "stage": "spot_fetch", "error": err or "spot is 0", "wallet": wallet}
         spot = spot_ltp
@@ -2577,34 +2729,35 @@ async def _select_affordable_option(
     budget = wallet * (_clamp(max_deploy_pct, 1, 100) / 100.0)
     raw_rows = sorted(chain_meta.get("strikes") or [], key=lambda r: _leg_sort_key(r, side, atm))
     candidates = []
-    async with httpx.AsyncClient(timeout=12) as c:
-        for row in raw_rows:
-            leg = row.get(side_key)
-            if not leg or not leg.get("p_symbol"):
-                continue
-            ltp, err = await _ltp_via_script_details(c, sess, leg["p_symbol"], fo_seg)
-            lot_size = int(leg.get("lot_size") or (20 if instrument == "SENSEX" else 65))
-            # NIFTY fallback corrected from stale 75 -> 65 (confirmed current real
-            # lot size from actual Kotak position data). This only applies if the
-            # scrip master's own iLotSize field is somehow missing — the dynamic
-            # value from leg.get("lot_size") is preferred and used whenever available.
-            ltp = float(ltp or 0)
-            per_lot_cost = round(ltp * lot_size, 2) if ltp > 0 else 0.0
-            affordable = bool(ltp >= min_option_ltp and per_lot_cost > 0 and per_lot_cost <= budget)
-            candidates.append({
-                "strike": float(row.get("strike")),
-                "atm": float(row.get("strike")) == atm,
-                "side": side,
-                "p_symbol": leg.get("p_symbol"),
-                "p_trd_symbol": leg.get("p_trd_symbol"),
-                "lot_size": lot_size,
-                "ltp": ltp,
-                "per_lot_cost": per_lot_cost,
-                "affordable": affordable,
-                "distance_from_atm": abs(float(row.get("strike") or 0) - atm),
-                "error": err,
-            })
-            await asyncio.sleep(0.05)
+    ltps = await _option_ltps(sess, [
+        (fo_seg, row[side_key]["p_symbol"]) for row in raw_rows
+        if row.get(side_key) and row[side_key].get("p_symbol")])
+    for row in raw_rows:
+        leg = row.get(side_key)
+        if not leg or not leg.get("p_symbol"):
+            continue
+        ltp = ltps.get(leg["p_symbol"], 0.0)
+        lot_size = int(leg.get("lot_size") or (20 if instrument == "SENSEX" else 65))
+        # NIFTY fallback corrected from stale 75 -> 65 (confirmed current real
+        # lot size from actual Kotak position data). This only applies if the
+        # scrip master's own iLotSize field is somehow missing — the dynamic
+        # value from leg.get("lot_size") is preferred and used whenever available.
+        ltp = float(ltp or 0)
+        per_lot_cost = round(ltp * lot_size, 2) if ltp > 0 else 0.0
+        affordable = bool(ltp >= min_option_ltp and per_lot_cost > 0 and per_lot_cost <= budget)
+        candidates.append({
+            "strike": float(row.get("strike")),
+            "atm": float(row.get("strike")) == atm,
+            "side": side,
+            "p_symbol": leg.get("p_symbol"),
+            "p_trd_symbol": leg.get("p_trd_symbol"),
+            "lot_size": lot_size,
+            "ltp": ltp,
+            "per_lot_cost": per_lot_cost,
+            "affordable": affordable,
+            "distance_from_atm": abs(float(row.get("strike") or 0) - atm),
+            "error": None if ltp > 0 else "no price from Kotak",
+        })
     affordable = [c for c in candidates if c["affordable"]]
     if not affordable:
         cheapest = min([c for c in candidates if c["per_lot_cost"] > 0], key=lambda x: x["per_lot_cost"], default=None)
@@ -2700,8 +2853,12 @@ class TradeExecuteRequest(BaseModel):
     allow_market_order: bool = False
     max_slippage_pct: float = 2.0      # buy limit = ltp * (1 + this%)
     product: str = "NRML"
+    tp_pct: float = 3.0                # both applied to the actual fill price
+    sl_pct: float = 3.5
 
 async def _execute_trade_plan(req: TradeExecuteRequest) -> dict:
+    if not req.dry_run and trade_manager.active():
+        return {"success": False, "stage": "open_position", "error": "a position is already open or pending"}
     window = _entry_window_status(req.bypass_time_check)
     if not window["allowed"]:
         return {"success": False, "stage": "time_window", "error": window["reason"], "window": window}
@@ -2737,7 +2894,7 @@ async def _execute_trade_plan(req: TradeExecuteRequest) -> dict:
         return {"success": False, "stage": "risk", "error": risk_reason, "signal": sig, "chain": chain, "risk": risk_engine.state()}
     if req.order_type.upper() == "MKT" and not req.allow_market_order:
         return {"success": False, "stage": "order_guard", "error": "MKT blocked unless allow_market_order=true"}
-    buy_price = max(0.05, _round_to_tick(sel["ltp"] * (1 + max(0, req.max_slippage_pct) / 100.0)))
+    buy_price = _entry_limit(sel["ltp"], req.max_slippage_pct)
     order_payload = {
         "session_id": req.session_id,
         "trading_symbol": sel["p_trd_symbol"],
@@ -2756,9 +2913,12 @@ async def _execute_trade_plan(req: TradeExecuteRequest) -> dict:
     }
     if req.dry_run:
         return {"success": True, "stage": "dry_run", "message": "trade plan ready; no order placed", **plan}
-    res = await place_order(OrderRequest(**order_payload))
-    accepted = isinstance(res, dict) and res.get("stat") == "Ok"
-    return {"success": accepted, "stage": "live_order", "order_result": res, **plan}
+    res = await trade_manager.enter(
+        req.session_id, symbol=sel["p_trd_symbol"], segment=chain["fo_segment"],
+        token=sel["p_symbol"], side=side, qty=int(sel["qty"]), lot_size=int(sel["lot_size"]),
+        price=buy_price, tp_pct=req.tp_pct, sl_pct=req.sl_pct, product=req.product, auto=True)
+    return {"success": res["success"], "stage": "live_order", "error": res.get("error"),
+            "trade": res.get("trade"), **plan}
 
 @app.post("/trade/execute")
 async def trade_execute(req: TradeExecuteRequest):
@@ -2855,6 +3015,20 @@ async def test_place(req: TestPlaceRequest):
                 cancel_diag = {"http_status": cr.status_code, "body": cb, "parse_error": cerr}
             except httpx.HTTPError as e:
                 cancel_diag = {"transport_error": f"{type(e).__name__}: {e}"}
+    protected = None
+    if order_no:
+        # The test order can fill before the cancel lands. If it did, or that
+        # can't be confirmed, track it so any filled quantity gets a stop loss.
+        try:
+            book = await trade_manager.order_book(req.session_id)
+        except Exception:
+            book = None
+        row = next((o for o in book or [] if o["order_no"] == str(order_no)), None)
+        if row is None or row["filled"] or row["state"] == "working":
+            protected = trade_manager.adopt_filled(
+                req.session_id, symbol=sel["p_trd_symbol"], segment=chain["fo_segment"],
+                token=sel["p_symbol"], side=side, lot_size=lot_size, tp_pct=3.0, sl_pct=3.5,
+                order={"order_no": str(order_no), "qty": qty, "price": safe_limit})
     rejected_reason = body.get("emsg") or body.get("message") if isinstance(body, dict) else None
     cancel_body = cancel_diag.get("body") if isinstance(cancel_diag, dict) else None
     cancel_confirmed = isinstance(cancel_body, dict) and cancel_body.get("stat") == "Ok"
@@ -2870,6 +3044,7 @@ async def test_place(req: TestPlaceRequest):
         "rejected_reason": rejected_reason,
         "place": place_diag,
         "cancel": cancel_diag,
+        "tracked_trade": protected,
         "warning": "A test order is a real order and may execute before cancellation. Verify the Kotak order book immediately.",
         "note": "Test order uses affordable strike selection, not fixed ATM CE. Inspect place.body/emsg and place.body_snippet for broker rejection details.",
     }
@@ -2889,10 +3064,9 @@ async def resolve_strike(req: ResolveStrikeRequest):
     side = req.side.upper()
     if side not in ("CE", "PE"):
         raise HTTPException(status_code=400, detail="side must be CE or PE")
-    async with httpx.AsyncClient(timeout=10) as c:
-        spot, err = await _ltp_via_script_details(c, sess, inst["neo_symbol"], inst["exchange_segment"])
-        if not spot or spot <= 0:
-            return {"ok": False, "error": f"spot fetch failed: {err}"}
+    spot, err = await _ltp_via_script_details(kotak_client(), sess, inst["neo_symbol"], inst["exchange_segment"])
+    if not spot or spot <= 0:
+        return {"ok": False, "error": f"spot fetch failed: {err}"}
     step = 100 if req.instrument.upper() in ("BANKNIFTY", "SENSEX") else 50
     n = max(6, int(abs(req.strike - spot) / step) + 2)
     try:
@@ -2906,8 +3080,7 @@ async def resolve_strike(req: ResolveStrikeRequest):
     if not leg:
         return {"ok": False, "error": f"no {side} leg for strike {req.strike}"}
     fo_seg = _fo_segment(req.instrument)
-    async with httpx.AsyncClient(timeout=10) as c:
-        ltp, err = await _ltp_via_script_details(c, sess, leg["p_symbol"], fo_seg)
+    ltp, err = await _ltp_via_script_details(kotak_client(), sess, leg["p_symbol"], fo_seg)
     if ltp is None or ltp <= 0:
         return {"ok": False, "error": f"option ltp: {err or 'no data'}"}
     return {
