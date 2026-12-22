@@ -15,7 +15,7 @@ from net import IPV4_SOCKET, http_client
 
 class Ipv4Only(unittest.IsolatedAsyncioTestCase):
     def test_every_live_client_comes_from_net(self):
-        for name in ("main.py", "scrip.py", "streamer.py", "execution.py", "risk.py"):
+        for name in ("main.py", "scrip.py", "streamer.py", "execution.py", "risk.py", "statefile.py"):
             with open(os.path.join(ROOT, name)) as f:
                 src = f.read()
             self.assertEqual(re.findall(r"httpx\.(?:AsyncClient|Client|get|post|request)\(", src), [], name)
