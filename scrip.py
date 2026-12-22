@@ -28,6 +28,8 @@ from typing import Any
 
 import httpx
 
+from net import http_client
+
 logger = logging.getLogger(__name__)
 
 
@@ -82,7 +84,7 @@ class ScripMaster:
             return self._cache[key]
 
     async def _download(self, sess: dict, segment: str) -> list[dict]:
-        async with httpx.AsyncClient(timeout=120) as c:
+        async with http_client(timeout=120) as c:
             paths = await self._file_paths(c, sess)
             file_url = paths.get(segment)
             if not file_url:
