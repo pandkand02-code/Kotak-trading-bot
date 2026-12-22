@@ -142,7 +142,7 @@ async def _send_telegram_message(text: str) -> dict:
         return {"ok": False, "error": "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not configured"}
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
-        async with httpx.AsyncClient(timeout=10) as c:
+        async with http_client(timeout=10) as c:
             r = await c.post(url, json={
                 "chat_id": TELEGRAM_CHAT_ID,
                 "text": text,
@@ -210,6 +210,7 @@ streamers: dict[str, KotakStreamer] = {}
 
 from scrip import ScripMaster
 from risk import RiskEngine
+from net import http_client
 from execution import TradeManager, num
 from ticks import TickRecorder
 scrip_master = ScripMaster()
@@ -223,7 +224,7 @@ _kotak_client: httpx.AsyncClient | None = None
 def kotak_client() -> httpx.AsyncClient:
     global _kotak_client
     if _kotak_client is None or _kotak_client.is_closed:
-        _kotak_client = httpx.AsyncClient(
+        _kotak_client = http_client(
             timeout=httpx.Timeout(10.0, connect=5.0),
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60),
         )
@@ -418,7 +419,7 @@ async def health():
 
 @app.post("/auth/login")
 async def login(req: LoginRequest):
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         try:
             r = await c.post(KOTAK_LOGIN_URL,
                 headers={"Authorization": req.access_token, "neo-fin-key": NEO_FIN_KEY, "Content-Type": "application/json"},
@@ -434,7 +435,7 @@ async def login(req: LoginRequest):
 
 @app.post("/auth/validate")
 async def validate(req: ValidateRequest):
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         try:
             r = await c.post(KOTAK_VALIDATE_URL,
                 headers={"Authorization": req.access_token, "neo-fin-key": NEO_FIN_KEY,
@@ -536,7 +537,7 @@ def _clean_num(v):
 @app.post("/wallet/limits")
 async def limits(req: SessionRequest):
     sess = get_session(req.session_id)
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         try:
             r = await c.post(f"{sess['base_url']}/quick/user/limits",
                 headers={"Auth": sess["session_token"], "Sid": sess["session_sid"],
@@ -889,7 +890,7 @@ async def get_ltp(req: QuoteRequest):
     inst = INSTRUMENT_TOKENS.get(req.instrument.upper())
     if not inst:
         raise HTTPException(status_code=400, detail=f"Unknown instrument: {req.instrument}")
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         try:
             item, err = await _get_quote_item(c, sess, inst["neo_symbol"], inst["exchange_segment"])
             if err:
@@ -922,7 +923,7 @@ async def get_ohlc(req: QuoteRequest):
     inst = INSTRUMENT_TOKENS.get(req.instrument.upper())
     if not inst:
         raise HTTPException(status_code=400, detail=f"Unknown instrument: {req.instrument}")
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         try:
             item, err = await _ohlc_via_script_details(c, sess, inst["neo_symbol"], inst["exchange_segment"])
             if err:
@@ -946,7 +947,7 @@ async def get_market_data(req: QuoteRequest):
                 asyncio.create_task(s_ws.subscribe([inst, vix]))
         except Exception:
             pass
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         queries = [
             f"{inst['exchange_segment']}|{inst['neo_symbol']}",
             f"{vix['exchange_segment']}|{vix['neo_symbol']}"
@@ -990,7 +991,7 @@ async def get_market_data(req: QuoteRequest):
         except (TypeError, ValueError):
             ltp_vix = None
     if ltp_vix is None or ltp_vix <= 0:
-        async with httpx.AsyncClient(timeout=8) as c:
+        async with http_client(timeout=8) as c:
             vix_single, _ = await _get_quote_item(c, sess, "INDIA VIX", vix["exchange_segment"])
             if isinstance(vix_single, dict):
                 try:
@@ -1090,7 +1091,7 @@ async def get_market_data(req: QuoteRequest):
             "pivots":       pivots,
             "pivots_error": prev_day_err if not pivots else None,
         }
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with http_client(timeout=10) as c:
         single_item, single_err = await _get_quote_item(c, sess, inst["neo_symbol"], inst["exchange_segment"])
     if isinstance(single_item, dict) and float(single_item.get("ltp") or 0) > 0:
         ltp_inst = float(single_item["ltp"])
@@ -1424,7 +1425,7 @@ async def _fetch_free_news(instrument: str, max_age: int) -> tuple[list[dict], l
     key = instrument.upper()
     sources.insert(0, (f"google_{key.lower()}", f"https://news.google.com/rss/search?q={key}%20market%20India%20when:10m&hl=en-IN&gl=IN&ceid=IN:en"))
     all_items: list[dict] = []
-    async with httpx.AsyncClient(timeout=8, headers={"User-Agent": ua, "Accept": "application/rss+xml, application/xml, text/xml, */*"}) as c:
+    async with http_client(timeout=8, headers={"User-Agent": ua, "Accept": "application/rss+xml, application/xml, text/xml, */*"}) as c:
         for src, url in sources:
             try:
                 r = await c.get(url, follow_redirects=True)
@@ -1532,7 +1533,7 @@ async def news_telegram(req: TelegramNewsRequest):
     url = f"https://t.me/s/{channel}"
     headers = {"User-Agent": _YAHOO_UA, "Accept": "text/html,*/*"}
     try:
-        async with httpx.AsyncClient(timeout=10, follow_redirects=True, headers=headers) as c:
+        async with http_client(timeout=10, follow_redirects=True, headers=headers) as c:
             r = await c.get(url)
     except httpx.HTTPError as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}", "channel": channel}
@@ -1959,7 +1960,7 @@ async def stream_status(req: SessionRequest):
 @app.post("/scrip/search")
 async def search_scrip(req: SearchRequest):
     sess = get_session(req.session_id)
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         try:
             params = {"symbol": req.symbol, "exchange_segment": req.exchange_segment}
             if req.expiry:        params["expiry"] = req.expiry
@@ -2001,7 +2002,7 @@ async def chain_atm(req: ChainRequest):
         raise HTTPException(status_code=400, detail=f"Unknown instrument: {req.instrument}")
     spot = req.spot
     if spot <= 0:
-        async with httpx.AsyncClient(timeout=10) as c:
+        async with http_client(timeout=10) as c:
             ltp, err = await _ltp_via_script_details(c, sess, inst["neo_symbol"], inst["exchange_segment"])
             if ltp is None or ltp <= 0:
                 return {"success": False, "error": f"spot fetch failed: {err}", "instrument": req.instrument}
@@ -2086,7 +2087,7 @@ async def test_historical_data(req: HistoricalDataTestRequest):
 
     async def try_call(label, method, url, **kwargs):
         try:
-            async with httpx.AsyncClient(timeout=15) as c:
+            async with http_client(timeout=15) as c:
                 if method == "GET":
                     r = await c.get(url, headers=headers, **kwargs)
                 else:
@@ -2155,7 +2156,7 @@ async def chain_mcx_preview(req: MCXChainPreviewRequest):
                 "symbol": req.symbol, "hint": "check pSymbolName spelling in the mcx_fo CSV — may not be exactly 'CRUDEOIL'"}
     debug["front_month_future"] = fut
 
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         spot, spot_err = await _ltp_via_script_details(c, sess, fut["p_symbol"], "mcx_fo")
     if spot is None or spot <= 0:
         return {"success": False, "error": f"could not fetch future LTP as spot reference: {spot_err}",
@@ -2185,7 +2186,7 @@ async def chain_mcx_preview(req: MCXChainPreviewRequest):
         r["strike"]: {"strike": r["strike"], "atm": r["strike"] == chain_meta["atm"], "ce": None, "pe": None}
         for r in chain_meta["strikes"]
     }
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         for i in range(0, len(legs), 8):
             batch = legs[i:i + 8]
             results = await asyncio.gather(*[
@@ -2357,7 +2358,7 @@ async def scrip_status():
 @app.post("/positions")
 async def positions(req: SessionRequest):
     sess = get_session(req.session_id)
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         try:
             r = await c.get(f"{sess['base_url']}/quick/user/positions",
                 headers={"Auth": sess["session_token"], "Sid": sess["session_sid"], "neo-fin-key": NEO_FIN_KEY})
@@ -2371,7 +2372,7 @@ async def positions(req: SessionRequest):
 @app.post("/orders/list")
 async def orders_list(req: SessionRequest):
     sess = get_session(req.session_id)
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         try:
             r = await c.get(f"{sess['base_url']}/quick/user/orders",
                 headers={"Auth": sess["session_token"], "Sid": sess["session_sid"], "neo-fin-key": NEO_FIN_KEY})
@@ -2591,7 +2592,7 @@ async def option_full(req: OptionFullRequest):
     """
     sess = get_session(req.session_id)
     out = []
-    async with httpx.AsyncClient(timeout=12) as c:
+    async with http_client(timeout=12) as c:
         for leg in req.legs[:20]:
             item, err = await _get_quote_item(c, sess, leg.p_symbol, leg.exchange)
             if not item:
@@ -2952,10 +2953,8 @@ async def test_place(req: TestPlaceRequest):
         return {"success": False, "stage": "affordable_chain", "error": chain.get("error"), "chain": chain}
     sess = get_session(req.session_id)
     sel = chain["selected"]
-    # This is a REAL broker order, not a simulation. Keep the limit one
-    # exchange tick below LTP to reduce (but never eliminate) fill risk.
-    # NSE option premium tick is commonly ₹0.05; confirm the current contract
-    # tick size from the broker/scrip master before live deployment.
+    # This is a REAL broker order, not a simulation. The limit sits 20% below
+    # LTP so it is very unlikely to fill before the cancel lands.
     try:
         ltp = float(sel["ltp"])
         lot_size = int(sel["lot_size"])
@@ -2974,7 +2973,7 @@ async def test_place(req: TestPlaceRequest):
         logger.warning("Test order requested for %s lots; test with one lot first", lots)
 
     tick_size = 0.05
-    safe_limit = max(tick_size, math.floor((ltp - tick_size) / tick_size + 1e-9) * tick_size)
+    safe_limit = max(tick_size, _round_to_tick(ltp * 0.80))
     # A user-supplied price is an optional upper cap. Ignore 0/0.05 because
     # older frontends may still send the old default value of ₹0.05.
     if req.price is not None and float(req.price) > tick_size:
@@ -2989,7 +2988,7 @@ async def test_place(req: TestPlaceRequest):
         "qt": str(qty), "rt": "DAY", "tp": "0", "ts": sel["p_trd_symbol"], "tt": "B",
     }
     place_diag = {"url": place_url, "jData": jData, "selected": sel,
-                  "limit_price_reason": "one tick below selected option LTP; optional user cap applied",
+                  "limit_price_reason": "20% below selected option LTP; optional user cap applied",
                   "tick_size_assumption": tick_size,
                   "chain_summary": {k: chain.get(k) for k in ("wallet", "budget", "spot", "atm", "expiry")}}
     if not rl.check_order():
@@ -2998,7 +2997,7 @@ async def test_place(req: TestPlaceRequest):
                 "place": place_diag}
     logger.info("TEST order attempt: symbol=%s qty=%s limit=%s ltp=%s",
                 sel.get("p_trd_symbol"), qty, safe_limit, ltp)
-    async with httpx.AsyncClient(timeout=20) as c:
+    async with http_client(timeout=20) as c:
         try:
             r = await c.post(place_url, headers={"accept": "application/json", "Auth": sess["session_token"], "Sid": sess["session_sid"], "neo-fin-key": NEO_FIN_KEY, "Content-Type": "application/x-www-form-urlencoded"}, data={"jData": json.dumps(jData)})
         except httpx.HTTPError as e:
@@ -3008,13 +3007,15 @@ async def test_place(req: TestPlaceRequest):
     order_no = body.get("nOrdNo") if isinstance(body, dict) else None
     cancel_diag = {}
     if order_no:
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with http_client(timeout=15) as c:
             try:
                 cr = await c.post(f"{sess['base_url']}/quick/order/cancel", headers={"accept": "application/json", "Auth": sess["session_token"], "Sid": sess["session_sid"], "neo-fin-key": NEO_FIN_KEY, "Content-Type": "application/x-www-form-urlencoded"}, data={"jData": json.dumps({"am": "NO", "on": str(order_no)})})
                 cb, cerr = safe_json(cr)
                 cancel_diag = {"http_status": cr.status_code, "body": cb, "parse_error": cerr}
             except httpx.HTTPError as e:
                 cancel_diag = {"transport_error": f"{type(e).__name__}: {e}"}
+    if not order_no:
+        logger.warning(f"test_place rejected: price={safe_limit} http={r.status_code} body={(r.text or '')[:600]}")
     protected = None
     if order_no:
         # The test order can fill before the cancel lands. If it did, or that
@@ -3099,7 +3100,7 @@ async def resolve_strike(req: ResolveStrikeRequest):
 @app.post("/trades")
 async def trades(req: SessionRequest):
     sess = get_session(req.session_id)
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with http_client(timeout=15) as c:
         try:
             r = await c.get(f"{sess['base_url']}/quick/user/trades",
                 headers={"Auth": sess["session_token"], "Sid": sess["session_sid"], "neo-fin-key": NEO_FIN_KEY})
@@ -3333,7 +3334,7 @@ async def analyzer_backtest(p: AnalyzerParams):
     bar_years = interval_minutes / (60 * 24 * 365)
     cooldown_bars = max(1, math.ceil(p.cooldown_min / interval_minutes))
 
-    async with httpx.AsyncClient(timeout=20) as c:
+    async with http_client(timeout=20) as c:
         bars, err = await _yahoo_intraday_bars(c, p.instrument, p.days_back, p.interval)
         if err:
             return {"success": False, "error": f"index fetch: {err}"}
